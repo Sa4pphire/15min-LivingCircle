@@ -27,9 +27,26 @@ Python 向引擎标准输入写入一个 JSON 对象；引擎向标准输出写�
 - `facilityTravelTimes` 返回每个设施的 `id`、`category`、最佳 `accessEdgeId`／`bestEntranceId`、`reachable`、`travelTimeSeconds`；超出 900 秒但连通的设施仍有耗时，不连通时为 `null`。`grayZones` 逐类返回状态、当前中心点可达范围内的精确 `uncoveredEdges`、未覆盖街段长度／比例和近似 `displayGeometryMeters`。仅统计 `sidewalk`、`shared_way` 街段长度，不把过街边或转向边算作灰区。展示面不参与判定。`diagnostics` 返回可达节点数、完整可达的过街边数、`closedRoadFaceCount`（按显式连接且完整可达的道路所围成的面数）、`roadClosureFilledCellCount`（由这些面额外补入的展示网格数）及警告码。几何相交但节点不连接不形成闭合面；仅凭面积过滤不能消除与外部相通的视觉缺口。
 - 错误结果为 `{"schemaVersion":2,"success":false,"error":{"code":"…","message":"…"}}`。
 
+Python 的分析状态新增可选 `errorCode`，与原有 `error` 文本并存；它属于 HTTP
+任务状态，不加入 C++ 输入／输出封套。有效 v2 失败响应保留 C++ 原生业务码，
+即使进程非零退出；引擎缺失、启动、超时、通信和协议异常由 Python 分类。
+已有首次结果后的 POI 补充异常仍按局部失败处理，码位于
+`result.metadata.poi.errorCode`，不把可用地图改成整体失败。详见
+[故障分类与重试边界](../docs/analysis-errors-and-retries.md)。
+
 注意 `displayGeometryMeters` 只是 **GeoJSON 风格** 的局部米制几何，不是可直接上图的经纬度 GeoJSON。Python 必须根据 `originBd09` 将每个 `[x,y]` 转为 BD-09 `[lng,lat]`，然后再构造真正的 GeoJSON `MultiPolygon`。仓库中的输入与输出样例用于字段结构示意，并非同一轮计算的逐字段配对；新展示面应以当前引擎实际输出为准。所有样例仅供开发和联调，不代表任何真实街区。
 
 Python 协作者可按 [对接清单](python-handoff.md) 逐项联调。
+
+## 时间预算与空间读取
+
+2026-11-12：Python 可从原生 v2 区域包按块组装普通 engine-v2 输入，HTTP 参数、图字段和 RPC proto 不变。单次输入仍限 20,000,000 字节／30,000 节点／50,000 边，区域全部存储量与单次输入量分开。公共 Python 编码在启动子进程或发 RPC 前检查最终 JSON；C++ CLI 分段有界读取，解析器、快照和 RPC 输入字节常量复用 input_limits.hpp。Python 图块预算失败为 GRAPH_INPUT_LIMIT，最终编码／C++ 输入超限保持 INVALID_INPUT；不存在截断后继续计算的降级。
+
+2026-11-08：内部 `shortest_times` 增加可选累计时间上限，默认不限，不新增或更改 v2 请求字段。普通非局部实验、无设施且无路线目标的首算按 `thresholdSeconds` 搜索；分类覆盖等只消费阈值内区间的多源搜索也使用上限。恰好达标的节点、部分可达道路、完整过街和起点接入耗时规则保持。
+
+`facilityTravelTimes` 与路线的预算外连通语义保持：设施专项、带设施精确时间或目标路线的主搜索仍不限。限定搜索未确定的节点不能据 Infinity 对外宣布断连。
+
+Python 普通分析可读取原版本的空间图块构建完整输入，原图 ID/边几何不变；需要精确设施耗时或路线时补读同版本全图。显式配置的固定图仍优先使用原 request-only 协议。源图计数与本次加载计数分开记录；细节、冷准备成本及未运行验收的边界见 [空间图块读取](../docs/spatial-graph-loading.md)。
 
 ## 按需设施计算
 
@@ -46,6 +63,8 @@ Python 必须保留第一轮完整结果，并只合并设施耗时；未核齐�
 完整模式另有 `reachableEdges`、`displayGeometry`、`coverage`，设施专用模式不含后三项。
 `diagnostics.buildMode` 与 `--health` 的 `buildMode` 指示 Debug/Release，不用于判定结果精度。
 Python 额外添加 `diagnostics.invocation`（编码、进程启动、通信、解码、总时长与字节数），总调用耗时包含原生各阶段。
+其中 `permitWaitMs` 单独记录等待 Python 业务计算许可的时间；原 `totalMs` 仍从取得许可后开始计时。
+它不属于 C++ 线协议。分析任务的 `timingsMs.cpp` 包含这段许可等待，`cpp.permitWait` 可单独查看。
 
 Python 分阶段状态保持 `status: running` 时可带 `result`，以 `resultRevision` 标识新结果；
 `poiStatus` 独立区分 `pending`、`ready`、`partial`、`unavailable` 和 `error`。
@@ -56,11 +75,13 @@ Python 分阶段状态保持 `status: running` 时可带 `result`，以 `resultR
 ### 单设施最短路径
 
 v2 输入可选 `routeFacilityId`（必须引用本次 `facilities[*].id`）和 `routeOnly: true`。
-起点与设施入口仍按现有规则拆入图；Dijkstra 在松弛时记录前驱边，随后回溯方向正确的折线。
+起点与设施入口仍按现有规则拆入图；`routeOnly: true` 使用 Dijkstra，在松弛时记录前驱边，随后回溯方向正确的折线。
+完整分析附带 `routeFacilityId`、普通生活圈和 `facilitiesOnly` 同样使用 Dijkstra，以保留其所需的完整到达时间。
 等待时间参与选路，不能按几何距离替代。多个入口仍取耗时最短的一个，路外起点接入和已提供的设施接入路径也计时。
-
-仅请求路径时跳过等时圈网格、面构建及类别灰区，不必重新分析整幅地图。
-输出额外的 `result.facilityRoute`：`facilityId`、`entranceId`、`connected`、`withinThreshold`、
+仅请求路径时跳过等时圈网格、面构建及类别灰区，但保留所有输入设施的精确到达时间以及已计算的可达节点计数和 frontier。
+`diagnostics.searchScope` 为 `analysis`。导航的多入口 A* 已移至显式 `requestType: "route"` 的
+[独立路线契约](navigation-route.README.md)，不会再收窄旧 `routeOnly` 的结果语义。
+输出额外的 `result.facilityRoute`：`facilityId`、`algorithm`（`astar` 或 `dijkstra`）、`entranceId`、`connected`、`withinThreshold`、
 `travelTimeSeconds`、`lengthMeters`、`crossingWaitSeconds`、`pathMeters` 和有序 `segments`。
 每段包含 `edgeId`、`kind`、`pathMeters`、`travelTimeSeconds`；接入段用 `origin_access`／`facility_access`，
 其余沿用 `sidewalk`／`shared_way`／`turn`／`crossing`。零距离路径返回两个相同点及空段数组。
@@ -72,7 +93,8 @@ Python 保留最近 16 次完成的合成分析上下文，使用那次起点、
 也不调用百度。返回地图坐标 `LineString` 和分段路线，前端再按同一标定映射到 SVG。
 状态为 `ready`／`unmapped`／`unreachable`。合成模式没有绑定入口时，在最近可步行边接入距离加 10 米的局部距离带内，
 最多生成 16 个候选投影点到 POI 的直线接入，去重共享端点。把候选作为同一设施的多个 `entrances`，
-一次 C++ Dijkstra 按“到候选的路网耗时＋最后接入耗时”选最优，不再仅按 POI 到道路的直线距离选路。
+一次 C++ 计算按“到候选的路网耗时＋最后接入耗时”选最优，不仅按 POI 到道路的直线距离选路。
+Python 使用引擎返回的 `algorithm`，旧二进制未返回此字段时按 `dijkstra` 标记；前端接受两种算法，不能仅因升级了 Python 就宣称实际运行了 A*。
 最近边是普通人行道时，其他候选只限同一 `streetBlockId`、同一 `side`；最近边是共享通道时只扩展共享通道候选。
 接入直线不得横穿其他已建模的普通人行道，以免借候选跳过道路侧保护和过街等待。
 这只是有界局部候选的合成估算，不保证所有现实入口或几何最短路径，仍未核查建筑、围墙、水体和通行权限。

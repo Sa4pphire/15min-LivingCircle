@@ -4,8 +4,11 @@
 #include "isochrone/analysis_request.hpp"
 #include "isochrone/execution_control.hpp"
 #include "isochrone/graph_snapshot.hpp"
+#include "isochrone/route.hpp"
 
 namespace isochrone::detail {
+
+[[nodiscard]] AnalysisRequest route_geometry_request(const RouteRequest& request);
 
 void validate_schema_version(int schema_version);
 // Keep the joint parameter/node/local/edge/category/facility error order.

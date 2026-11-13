@@ -7,6 +7,17 @@ from .engine_errors import EngineError
 from .walking_types import normalize_graph
 
 
+MAX_JSON_INPUT_BYTES = 20_000_000
+
+
+def _encode_input(document: dict[str, Any]) -> bytes:
+    encoded = json.dumps(document, ensure_ascii=False, allow_nan=False,
+                         separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_JSON_INPUT_BYTES:
+        raise EngineError("INVALID_INPUT: engine input is too large", code="INVALID_INPUT")
+    return encoded
+
+
 _EDGE_WIRE_FIELDS = frozenset({
     "id", "from", "to", "kind", "accessMode", "pathMeters", "streetBlockId",
     "side", "sharedWayType", "widthMeters", "waitSeconds",
@@ -38,8 +49,7 @@ def compact_graph_fields(graph: dict[str, Any]) -> dict[str, Any]:
 
 def encode_engine_input(payload: dict[str, Any]) -> bytes:
     wire = {**payload, **compact_graph_fields(payload)}
-    return json.dumps(wire, ensure_ascii=False, allow_nan=False,
-                      separators=(",", ":")).encode("utf-8")
+    return _encode_input(wire)
 
 
 def encode_analysis_request(payload: dict[str, Any]) -> bytes:
@@ -47,8 +57,7 @@ def encode_analysis_request(payload: dict[str, Any]) -> bytes:
     if "nodes" in payload or "edges" in payload:
         raise EngineError("INVALID_INPUT: analysis request must not contain nodes or edges",
                           code="INVALID_INPUT")
-    return json.dumps(payload, ensure_ascii=False, allow_nan=False,
-                      separators=(",", ":")).encode("utf-8")
+    return _encode_input(payload)
 
 
 def decode_engine_result(stdout: bytes, *, returncode: int | None = 0,

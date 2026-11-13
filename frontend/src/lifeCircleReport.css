@@ -65,7 +65,8 @@
 .lcr-place-list > li { border-bottom: 1px solid #dce7df; }
 .lcr-place-list > li > button { display: flex; align-items: center; gap: 13px; text-align: left; width: 100%; padding: 17px 3px; border: 0; background: none; color: #173c3a; cursor: pointer; }
 .lcr-place-list > li > button[aria-pressed=true] { color: #147d72; }
-.lcr-place-glyph { flex: none; display: grid; place-items: center; width: 33px; height: 33px; background: #e5eee7; border-radius: 50%; color: var(--category-color); font-size: 12px; }
+.lcr-place-icon { flex: none; display: grid; place-items: center; width: 33px; height: 33px; color: var(--category-color); }
+.lcr-place-icon svg { display: block; width: 20px; height: 20px; }
 .lcr-place-name { min-width: 0; flex: 1; display: grid; gap: 7px; }
 .lcr-place-name strong { font-weight: 600; font-size: 14px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lcr-place-name small { color: #759182; font-size: 11px; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,9 +1,11 @@
-"""提供基于 JSON 文件的短期缓存。"""
+"""Shared response-cache selection, with the existing JSON-file implementation."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import tempfile
@@ -11,6 +13,38 @@ from typing import Any
 
 from .settings import REPO_ROOT, settings
 from .poi_cache import PoiCache
+
+
+class ProviderCacheUnavailable(OSError):
+    """Storage failure; callers must not treat it as an online cache miss."""
+
+
+def cache_backend_name(cache=None):
+    """Report an injected cache when present, otherwise the configured factory."""
+    if cache is not None and hasattr(cache, 'backend_name'):
+        return cache.backend_name
+    backend = settings.provider_cache_backend
+    if backend == 'auto':
+        backend = settings.region_storage_backend
+    return 'mysql_provider_cache' if backend == 'mysql' else 'shared_baidu_json'
+
+
+def create_shared_baidu_cache(cache_dir=None, coordination_path=None,
+                              ttl_seconds=None, stale_seconds=None):
+    """Select one active response/coordination backend; never fall back on error."""
+    if cache_backend_name() == 'mysql_provider_cache':
+        from .mysql_cache import MySQLProviderCache
+        return MySQLProviderCache(ttl_seconds, stale_seconds)
+    return SharedBaiduCache(cache_dir or settings.analysis_cache_dir, coordination_path,
+                            ttl_seconds, stale_seconds)
+
+
+async def call_cache(cache, method, *args, **kwargs):
+    """Bridge existing synchronous file helpers and asynchronous MySQL reads."""
+    operation = getattr(cache, method)
+    if inspect.iscoroutinefunction(operation):
+        return await operation(*args, **kwargs)
+    return await asyncio.to_thread(operation, *args, **kwargs)
 
 
 # 根据接口名称和规范化参数生成稳定缓存键
@@ -127,6 +161,8 @@ class SharedBaiduCache(PoiCache):
     only coordinates leases/cooldowns; normalized v1 entries are read-only
     migration sources, not a second active POI response cache.
     """
+
+    backend_name = 'shared_baidu_json'
 
     def __init__(self, cache_dir: Path, coordination_path: Path | None = None,
                  ttl_seconds: float | None = None, stale_seconds: float | None = None):

@@ -1,11 +1,11 @@
 import { poiInfo, visiblePois } from './poiFacilities.js';
 
 export const lifeCategories = [
-  { id: 'education', label: '学校', glyph: '校', color: '#2f6e91' },
-  { id: 'healthcare', label: '医院', glyph: '医', color: '#a53e50' },
-  { id: 'shopping', label: '商店', glyph: '店', color: '#795d18' },
-  { id: 'public_service', label: '便民服务', glyph: '公', color: '#68509b' },
-  { id: 'dining', label: '餐饮', glyph: '餐', color: '#b45f2f' },
+  { id: 'education', label: '学校', color: '#2f6e91' },
+  { id: 'healthcare', label: '医院', color: '#a53e50' },
+  { id: 'shopping', label: '商店', color: '#795d18' },
+  { id: 'public_service', label: '便民服务', color: '#68509b' },
+  { id: 'dining', label: '餐饮', color: '#b45f2f' },
 ];
 
 const finitePoint = point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);

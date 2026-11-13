@@ -2,10 +2,11 @@
 
 JSON is stored as original bytes, not reserialized by MySQL: the existing
 manifest hashes, numeric text, coordinate order and authoring data survive.
-Each operation owns a short-lived connection. No implicit schema creation,
-online edit API, filesystem fallback, or per-edge SQL belongs in this module.
+Each operation owns a short-lived connection. Read models are built during
+administrative import/backfill, not during online graph reads. No implicit DDL.
 """
 from contextlib import contextmanager
+from collections.abc import Mapping
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ _REGION_ID = re.compile(r'[a-z0-9][a-z0-9_-]{0,79}')
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 
 
-class RegionStoreError(RuntimeError):
+class RegionStoreError(OSError):
     """Storage/configuration failure with no driver message or credentials."""
 
 
@@ -62,7 +63,7 @@ def _snapshot(manifest_bytes: bytes, files: dict[str, bytes]):
     if len(manifest_bytes) > MAX_FILE_BYTES:
         raise ValueError('区域包清单不能超过 32 MiB')
     manifest = _json(manifest_bytes)
-    if (not isinstance(manifest, dict) or manifest.get('packageSchemaVersion') != 1 or
+    if (not isinstance(manifest, dict) or manifest.get('packageSchemaVersion') not in (1, 2) or
             not isinstance(manifest.get('name'), str) or not manifest['name'] or
             not isinstance(manifest.get('version'), str) or
             len(manifest['version']) > 255 or
@@ -72,9 +73,12 @@ def _snapshot(manifest_bytes: bytes, files: dict[str, bytes]):
     if manifest.get('status', 'ready') != 'ready':
         raise ValueError('仅支持导入已完成的区域包，不导入草稿')
     declared, hashes = manifest.get('files'), manifest.get('sha256')
-    if (not isinstance(declared, dict) or not {'network', 'context'} <= declared.keys() or
+    graph_role = 'graphCatalog' if manifest['packageSchemaVersion'] == 2 else 'network'
+    if (not isinstance(declared, dict) or not {graph_role, 'context'} <= declared.keys() or
             not isinstance(hashes, dict) or hashes.keys() != declared.keys()):
         raise ValueError('区域清单必须包含路网、底图及全部数据文件的校验和')
+    if manifest['packageSchemaVersion'] == 2 and 'network' in declared:
+        raise ValueError('分块区域包不能同时声明完整 network 文件')
     roles = {}
     aliases = {'manifest.json', 'readme.md'}
     for role, relative in declared.items():
@@ -91,7 +95,8 @@ def _snapshot(manifest_bytes: bytes, files: dict[str, bytes]):
     if set(files) != expected:
         raise ValueError('区域包存储文件与清单不一致')
     records = []
-    for relative, content in sorted(files.items()):
+    for relative in sorted(files):
+        content = files[relative]
         _relative_path(relative)
         if not isinstance(content, bytes) or len(content) > MAX_FILE_BYTES:
             raise ValueError('区域包单文件必须为字节数据且不能超过 32 MiB')
@@ -106,6 +111,22 @@ def _snapshot(manifest_bytes: bytes, files: dict[str, bytes]):
     version_id = _digest(json.dumps(identity, ensure_ascii=False, sort_keys=True,
                                     separators=(',', ':')).encode('utf-8'))
     return manifest, roles, version_id
+
+
+class _DirectoryFiles(Mapping):
+    """Read one archive member at a time during administrative import."""
+
+    def __init__(self, paths):
+        self.paths = paths
+
+    def __iter__(self):
+        return iter(self.paths)
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, key):
+        return _read_file(self.paths[key])
 
 
 class MySQLRegionRepository:
@@ -148,12 +169,13 @@ class MySQLRegionRepository:
 
     def initialize_schema(self) -> None:
         """Explicit administrative DDL; MySQL DDL is not one rollback unit."""
-        schema = Path(__file__).resolve().parents[1] / 'sql' / '001_region_packages.sql'
+        schema_dir = Path(__file__).resolve().parents[1] / 'sql'
         with self._connection() as connection, connection.cursor() as cursor:
-            # This fixed migration contains only CREATE TABLE statements.
-            for statement in schema.read_text(encoding='utf-8').split(';'):
-                if statement.strip():
-                    cursor.execute(statement)
+            # Explicit administrative migrations; never called by app startup.
+            for name in ('001_region_packages.sql', '002_region_read_models.sql', '003_provider_cache.sql'):
+                for statement in (schema_dir / name).read_text(encoding='utf-8').split(';'):
+                    if statement.strip():
+                        cursor.execute(statement)
             connection.commit()
 
     def list_published(self) -> list[dict[str, str]]:
@@ -161,6 +183,10 @@ class MySQLRegionRepository:
             cursor.execute('SELECT region_id, current_version_id AS version_id FROM regions '
                            'WHERE current_version_id IS NOT NULL ORDER BY region_id')
             return list(cursor.fetchall())
+
+    def open_version(self, region_id: str, version_id: str):
+        from .mysql_region_snapshot import open_snapshot
+        return open_snapshot(self, region_id, version_id)
 
     def load_version(self, region_id: str, version_id: str) -> tuple[bytes, dict[str, bytes]]:
         _identity(region_id, version_id)
@@ -189,8 +215,22 @@ class MySQLRegionRepository:
             raise RegionStoreError('数据库区域内容与版本标识不一致')
         return manifest_bytes, files
 
+    def backfill(self, region_id: str, version_id: str) -> dict:
+        from .mysql_read_models import MODEL_VERSION, build_read_model, write_read_model
+        manifest_bytes, files = self.load_version(region_id, version_id)
+        prepared = build_read_model(_json(manifest_bytes), files)
+        with self._connection() as connection, connection.cursor() as cursor:
+            # Match import's regional lock; do not change the published pointer.
+            cursor.execute('INSERT INTO regions (region_id) VALUES (%s) '
+                           'ON DUPLICATE KEY UPDATE region_id=region_id', (region_id,))
+            write_read_model(cursor, region_id, version_id, prepared)
+            connection.commit()
+        return {'region_id': region_id, 'version_id': version_id,
+                'readModelVersion': MODEL_VERSION, 'ready': True}
+
     def import_directory(self, directory: Path, *, publish: bool = False) -> dict:
         from .region_package import load_region
+        from .mysql_read_models import MODEL_VERSION, build_read_model, write_read_model
 
         directory = Path(directory).resolve()
         region = load_region(directory)
@@ -200,22 +240,25 @@ class MySQLRegionRepository:
         manifest_bytes = _read_file(directory / 'manifest.json')
         if _json(manifest_bytes) != region.manifest:
             raise ValueError('读取期间区域清单发生变化，请停止编辑后重试')
-        files = {_relative_path(relative): _read_file(region.file(role))
+        paths = {_relative_path(relative): region.file(role)
                  for role, relative in region.manifest['files'].items()}
         readme = directory / 'README.md'
         if readme.exists():
             if not readme.resolve().is_relative_to(directory):
                 raise ValueError('README 必须位于区域包目录内')
-            files['README.md'] = _read_file(readme)
+            paths['README.md'] = readme
+        files = _DirectoryFiles(paths)
         manifest, roles, version_id = _snapshot(manifest_bytes, files)
         region_id = manifest['id']
-        graph = _json(files[manifest['files']['network']])
+        graph = (region.graph_header() if manifest['packageSchemaVersion'] == 2
+                 else _json(files[manifest['files']['network']]))
         context = _json(files[manifest['files']['context']])
         origin_key = 'originWgs84' if 'originWgs84' in graph else 'originBd09'
         if (graph.get('regionId', region_id) != region_id or
                 not isinstance(context, dict) or
                 context.get(origin_key) != [graph[origin_key]['lng'], graph[origin_key]['lat']]):
             raise ValueError('区域路网、底图的区域标识或坐标原点不一致')
+        prepared = build_read_model(manifest, files)
 
         with self._connection() as connection, connection.cursor() as cursor:
             # Serialize imports/publications for this region while retaining
@@ -235,6 +278,9 @@ class MySQLRegionRepository:
                 # One file per INSERT avoids assembling the whole package into
                 # one SQL packet. Raw bytes may expand during driver escaping.
                 for relative, content in files.items():
+                    role = roles.get(relative)
+                    if role is not None and _digest(content) != manifest['sha256'][role]:
+                        raise ValueError('导入期间区域资产发生变化，请冻结版本后重试')
                     cursor.execute('INSERT INTO region_files '
                                    '(region_id,version_id,relative_path,file_role,sha256,payload) '
                                    'VALUES (%s,%s,%s,%s,%s,%s)',
@@ -242,20 +288,24 @@ class MySQLRegionRepository:
                                     _digest(content), content))
             elif previous['manifest_sha256'] != _digest(manifest_bytes):
                 raise RegionStoreError('数据库已有内容版本与导入清单不一致')
+            write_read_model(cursor, region_id, version_id, prepared)
             if publish:
                 cursor.execute('UPDATE regions SET current_version_id=%s WHERE region_id=%s',
                                (version_id, region_id))
             connection.commit()
         return {'region_id': region_id, 'version_id': version_id,
-                'package_version': manifest['version'], 'created': created, 'published': publish}
+                'package_version': manifest['version'], 'created': created, 'published': publish,
+                'readModelVersion': MODEL_VERSION, 'ready': True}
 
     def publish(self, region_id: str, version_id: str) -> None:
+        from .mysql_read_models import require_ready
         _identity(region_id, version_id)
         with self._connection() as connection, connection.cursor() as cursor:
             cursor.execute('SELECT version_id FROM region_versions '
                            'WHERE region_id=%s AND version_id=%s', (region_id, version_id))
             if cursor.fetchone() is None:
                 raise FileNotFoundError('指定区域版本不存在')
+            require_ready(cursor, region_id, version_id)
             cursor.execute('INSERT INTO regions (region_id,current_version_id) VALUES (%s,%s) '
                            'ON DUPLICATE KEY UPDATE current_version_id=%s',
                            (region_id, version_id, version_id))

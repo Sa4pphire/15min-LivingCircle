@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:livingcircle:poi-snapshot:v2:sample",
+  "title": "来源中立的区域 POI 快照 v2（样本交付草案）",
+  "description": "每份文档保存一个来源的规范化样本。第一版只接收 WGS-84 原始位置；地点中心和入口候选分别存储，所有入口仍未核实，所有路网绑定仍未建立。",
+  "type": "object",
+  "required": ["schemaVersion", "regionId", "coordinateFrame", "dataset", "items"],
+  "properties": {
+    "schemaVersion": {"const": 2},
+    "regionId": {"type": "string", "minLength": 1},
+    "coordinateFrame": {
+      "type": "object",
+      "required": ["originWgs84", "engineAxis", "model", "networkRevision"],
+      "properties": {
+        "originWgs84": {
+          "type": "object",
+          "required": ["lng", "lat"],
+          "properties": {
+            "lng": {"type": "number", "minimum": -180, "maximum": 180},
+            "lat": {"type": "number", "exclusiveMinimum": -85, "exclusiveMaximum": 85}
+          },
+          "additionalProperties": false
+        },
+        "engineAxis": {"const": "east-north"},
+        "model": {"const": "existing-project-local-equirectangular-111320"},
+        "networkRevision": {"$ref": "#/$defs/sha256"}
+      },
+      "additionalProperties": true
+    },
+    "dataset": {
+      "type": "object",
+      "required": ["provider", "release", "acquiredAt", "attribution", "license", "sourceUrl", "rawSha256"],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1},
+        "release": {"type": ["string", "null"]},
+        "acquiredAt": {"type": "string", "format": "date-time"},
+        "attribution": {"type": "string", "minLength": 1},
+        "license": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "sourceUrl": {"type": "string", "format": "uri"},
+        "rawSha256": {"$ref": "#/$defs/sha256"}
+      },
+      "additionalProperties": true
+    },
+    "items": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/poi"}
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "localPoint": {
+      "type": "array",
+      "prefixItems": [{"type": "number"}, {"type": "number"}],
+      "items": false,
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "sourcePoint": {
+      "type": "object",
+      "required": ["coordType", "coordinates"],
+      "properties": {
+        "coordType": {"const": "wgs84ll"},
+        "coordinates": {
+          "type": "array",
+          "prefixItems": [
+            {"type": "number", "minimum": -180, "maximum": 180},
+            {"type": "number", "exclusiveMinimum": -85, "exclusiveMaximum": 85}
+          ],
+          "items": false,
+          "minItems": 2,
+          "maxItems": 2
+        }
+      },
+      "additionalProperties": false
+    },
+    "nullableTimestamp": {
+      "anyOf": [
+        {"type": "string", "format": "date-time"},
+        {"type": "null"}
+      ]
+    },
+    "entrance": {
+      "type": "object",
+      "required": ["id", "provider", "sourceId", "sourcePoint", "localPointMeters", "access", "verified", "associationMethod"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "provider": {"type": "string", "minLength": 1},
+        "sourceId": {"type": "string", "minLength": 1},
+        "sourcePoint": {"$ref": "#/$defs/sourcePoint"},
+        "localPointMeters": {"$ref": "#/$defs/localPoint"},
+        "access": {
+          "type": ["string", "null"],
+          "description": "保留来源明确给出的通行标签；未知为 null，不能因存在入口或邻近道路就填 yes。"
+        },
+        "verified": {"const": false},
+        "associationMethod": {
+          "const": "osm_way_member",
+          "description": "本次样本只把显式属于同一 POI way 的入口 node 记录为关联候选，不使用邻近推断。"
+        },
+        "sourceProperties": {"type": "object", "additionalProperties": true}
+      },
+      "additionalProperties": true
+    },
+    "poi": {
+      "type": "object",
+      "required": ["id", "provider", "sourceId", "name", "alternateNames", "address", "categories", "sourceCategories", "sourcePoint", "localPointMeters", "locationMethod", "sourceUpdatedAt", "confidence", "entrances", "routing"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "来源命名空间加来源 ID，例如 osm:node/123 或 overture:<gers-id>。"
+        },
+        "provider": {"type": "string", "minLength": 1},
+        "sourceId": {"type": "string", "minLength": 1},
+        "name": {
+          "type": "string",
+          "description": "来源缺名称时保留空字符串，不补成猜测的商户名。"
+        },
+        "alternateNames": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
+        },
+        "address": {"type": ["string", "null"]},
+        "rank": {
+          "type": "integer", "minimum": 1, "maximum": 3,
+          "description": "可选显示优先级，1 最优先、3 最后显示；缺失时教育/医疗/公共服务取 1，商超取 2，餐饮/未分类取 3，多类别取最小值。只影响地图显隐，不代表质量、可达性或搜索排序。"
+        },
+        "categories": {
+          "type": "array",
+          "items": {"enum": ["education", "healthcare", "shopping", "public_service", "dining"]},
+          "uniqueItems": true,
+          "description": "现有五类业务映射，允许空数组表示未分类；不能为了图面数量强行归类。"
+        },
+        "sourceCategories": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
+        },
+        "sourcePoint": {"$ref": "#/$defs/sourcePoint"},
+        "localPointMeters": {"$ref": "#/$defs/localPoint"},
+        "locationMethod": {
+          "enum": ["source_point", "osm_bbox_center"],
+          "description": "source_point 为来源提供的点；osm_bbox_center 为 Overpass way/relation 包围盒中心，不能称为几何质心或入口。"
+        },
+        "sourceUpdatedAt": {"$ref": "#/$defs/nullableTimestamp"},
+        "confidence": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "仅保存来源明确提供的置信分。未知为 null；不是入口正确率，也不能跨来源直接比较。"
+        },
+        "entrances": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/entrance"}
+        },
+        "routing": {
+          "type": "object",
+          "required": ["status", "graphRevision"],
+          "properties": {
+            "status": {"const": "unbound"},
+            "graphRevision": {"type": "null"}
+          },
+          "additionalProperties": false,
+          "description": "本次只交付地点及入口候选，不建立道路接入，因此不得写成已绑定或已可达。"
+        },
+        "sourceProperties": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "保存原 tags/taxonomy/names/sources 等信息，避免规范化后丢失可追溯出处。"
+        },
+        "comparison": {
+          "type": "object",
+          "properties": {
+            "eligible": {"type": "boolean"},
+            "exclusion": {"type": ["string", "null"]},
+            "nearestWalkwayDistanceMeters": {"type": ["number", "null"], "minimum": 0}
+          },
+          "additionalProperties": true,
+          "description": "本次比较派生字段，最近路段几何距离仅用于观察，不证明实际接入或可达性。"
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

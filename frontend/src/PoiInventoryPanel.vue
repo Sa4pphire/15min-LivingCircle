@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, watch } from "vue";
 import { poiAccessLabel, poiCacheLabel, poiCategoryCounts, poiCategoryStyles, poiEmptyLabel, poiInfo, poiSearchProgress, visiblePois } from "./poiFacilities.js";
+import PoiIcon from './PoiIcon.vue';
 
 const props = defineProps({ result: { type: Object, default: null },
   busy: { type: Boolean, default: false },
@@ -34,7 +35,7 @@ watch([() => props.result, () => props.category], () => { selected.value = null;
       <button type="button" :aria-pressed="category === 'all'" @click="emit('category', 'all')">全部 <b>{{ count('all') }}</b></button>
       <button v-for="(style, key) in poiCategoryStyles" :key="key" type="button"
         :style="{ '--poi-color': style.color }" :aria-pressed="category === key" @click="emit('category', key)">
-        <span aria-hidden="true">{{ style.glyph }}</span>{{ style.label }} <b>{{ count(key) }}</b>
+        <PoiIcon :category="key" class="poi-category-icon" />{{ style.label }} <b>{{ count(key) }}</b>
       </button>
     </div>
     <p v-if="!compact" class="poi-status" role="status">{{ status }}</p>
@@ -50,12 +51,12 @@ watch([() => props.result, () => props.category], () => { selected.value = null;
           <td>{{ row.queried ?? '—' }}</td><td>{{ row.displayed }}</td><td>{{ row.modelReachable }}</td>
         </tr></tbody>
       </table>
-      <p class="poi-explanation">*仅统计当前显示点位中的模型可达候选。学校门口等独立 POI 会单独计数，不等于学校或机构数量。</p>
+      <p class="poi-explanation">*仅统计当前圈内候选点位中的模型可达候选，不随地图缩放隐藏而减少。学校门口等独立 POI 会单独计数，不等于学校或机构数量。</p>
       <p v-if="entries.length" class="poi-explanation">点击设施名称，返回地图定位并查看详情。</p>
       <ul v-if="entries.length" class="poi-list">
         <li v-for="poi in entries" :key="poi.id">
           <button type="button" :aria-label="`在地图上查看${poi.name}`" @click="selected = poi; emit('select', poi)">
-            <span class="poi-list-glyph" :style="{ color: poiCategoryStyles[poi.category].color }">{{ poiCategoryStyles[poi.category].glyph }}</span>
+            <PoiIcon :category="poi.category" class="poi-list-icon" :style="{ color: poiCategoryStyles[poi.category].color }" />
             <span><strong>{{ poi.name }}</strong><small>{{ poiAccessLabel(poi) }}</small><small v-if="poi.address">{{ poi.address }}</small></span>
           </button>
         </li>
@@ -77,7 +78,7 @@ watch([() => props.result, () => props.category], () => { selected.value = null;
 .poi-filters { display: flex; flex-wrap: wrap; gap: 6px; }
 .poi-filters button { display: inline-flex; gap: 5px; align-items: center; border: 1px solid #c9dcd4; background: #fbfdfb; color: #385a50; padding: 7px 9px; font: inherit; font-size: 11px; cursor: pointer; }
 .poi-filters button[aria-pressed="true"] { border-color: #147d72; box-shadow: inset 0 -2px #147d72; }
-.poi-filters button span { color: var(--poi-color); font-weight: 700; }
+.poi-category-icon { flex: none; width: 16px; height: 16px; color: var(--poi-color); }
 .poi-filters b { font-variant-numeric: tabular-nums; }
 .poi-filters button:focus-visible, .poi-list button:focus-visible { outline: 2px solid #2f6e91; outline-offset: 2px; }
 .poi-status, .poi-cache-status, .poi-explanation, .poi-empty { font-size: 11px; line-height: 1.7; margin: 10px 0; }
@@ -90,7 +91,7 @@ watch([() => props.result, () => props.category], () => { selected.value = null;
 .poi-list { list-style: none; padding: 0; margin: 10px 0 0; max-height: 260px; overflow: auto; }
 .poi-list li { border-top: 1px solid #dce8e1; }
 .poi-list button { display: flex; align-items: flex-start; gap: 11px; width: 100%; padding: 11px 0; border: 0; background: transparent; text-align: left; color: inherit; font: inherit; cursor: pointer; }
-.poi-list-glyph { padding-top: 1px; font-weight: 700; }
+.poi-list-icon { flex: none; width: 16px; height: 16px; margin-top: 1px; }
 .poi-list strong { display: block; font-size: 12px; }
 .poi-list small { display: block; margin-top: 3px; font-size: 10px; line-height: 1.5; color: #5a756b; }
 .compact { padding: 7px; background: rgba(251, 253, 251, .96); }

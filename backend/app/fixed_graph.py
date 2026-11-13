@@ -212,6 +212,11 @@ class FixedGraphContext:
     def poi_frame(self) -> tuple | None:
         return self._poi_frame
 
+    def get_poi(self, uid):
+        if self._pois is None:
+            return None
+        return next((deepcopy(item) for item in self._pois['items'] if item['uid'] == uid), None)
+
     def search_pois(self, center, radius, category_ids, bounds=None):
         if self._pois is None:
             return None

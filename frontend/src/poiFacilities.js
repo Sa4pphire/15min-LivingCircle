@@ -1,20 +1,49 @@
 // Native Baidu coordinates stay BD-09. Preview points are the explicitly
 // approximate graph-meter alignment, NEVER unlabelled WGS-84 coordinates.
 export const poiCategoryStyles = {
-  education: { label: "学校", glyph: "校", color: "#2f6e91" },
-  healthcare: { label: "医院", glyph: "医", color: "#a53e50" },
-  shopping: { label: "商超", glyph: "购", color: "#795d18" },
-  public_service: { label: "公共服务", glyph: "公", color: "#68509b" },
-  dining: { label: "餐饮", glyph: "餐", color: "#b45f2f" },
+  education: { label: "学校", color: "#2f6e91" },
+  healthcare: { label: "医院", color: "#a53e50" },
+  shopping: { label: "商超", color: "#795d18" },
+  public_service: { label: "公共服务", color: "#68509b" },
+  dining: { label: "餐饮", color: "#b45f2f" },
 };
 
-export function regionPoiCandidates(region) {
+// Display priority only; smaller ranks appear earlier as the map zooms in.
+const defaultPoiRanks = { education: 1, healthcare: 1, public_service: 1, shopping: 2, dining: 3 };
+
+export function poiRank(poi) {
+  if (Number.isInteger(poi.rank) && poi.rank >= 1 && poi.rank <= 3) return poi.rank;
+  return Math.min(3, ...(poi.categories ?? [poi.category]).map(category => defaultPoiRanks[category] ?? 3));
+}
+
+// Split the usable zoom interval, not the unconstrained full-region fit.
+// Log scale matches map zoom: equal steps multiply the rendered scale equally.
+export function maxPoiRankForZoom(factor, minimum, maximum) {
+  if (![factor, minimum, maximum].every(Number.isFinite) || factor <= 0 ||
+      minimum <= 0 || maximum <= minimum) return 1;
+  const progress = Math.log2(factor / minimum) / Math.log2(maximum / minimum);
+  return progress >= 2 / 3 ? 3 : progress >= 1 / 3 ? 2 : 1;
+}
+
+export function validRegionPoiItems(items) {
+  return Array.isArray(items) && items.every(item => typeof item?.uid === 'string' && item.uid &&
+    typeof item.name === 'string' && item.name && item.coordType === 'bd09ll' &&
+    (!Object.hasOwn(item, 'rank') || (Number.isInteger(item.rank) && item.rank >= 1 && item.rank <= 3)) &&
+    Array.isArray(item.localPointMeters) && item.localPointMeters.length === 2 && item.localPointMeters.every(Number.isFinite) &&
+    Number.isFinite(item.lng) && Number.isFinite(item.lat) && Math.abs(item.lng) <= 180 && Math.abs(item.lat) < 85 &&
+    Array.isArray(item.categories) && item.categories.length && item.category === item.categories[0] &&
+    item.categories.every(key => Object.hasOwn(poiCategoryStyles, key)) &&
+    new Set(item.categories).size === item.categories.length) &&
+    new Set(items.map(item => item.uid)).size === items.length;
+}
+
+export function regionPoiCandidates(region, items = region?.pois?.items ?? []) {
   const bounds = region?.boundsMeters;
   if (!bounds) return [];
-  return (region?.pois?.items ?? []).filter(item => Object.hasOwn(poiCategoryStyles, item.category) &&
+  return items.filter(item => Object.hasOwn(poiCategoryStyles, item.category) &&
     item.localPointMeters[0] >= bounds.minX && item.localPointMeters[0] <= bounds.maxX &&
     item.localPointMeters[1] >= bounds.minY && item.localPointMeters[1] <= bounds.maxY).map(item => ({
-      ...item, id: item.uid, bd09: [item.lng, item.lat],
+      ...item, id: item.uid, inventoryOnly: true, rank: poiRank(item), bd09: [item.lng, item.lat],
       point: [item.localPointMeters[0], -item.localPointMeters[1]],
       categoryLabel: poiCategoryStyles[item.category].label,
       modelReachable: null, accessVerified: false, accessStatus: 'unverified_access',
@@ -23,7 +52,8 @@ export function regionPoiCandidates(region) {
 
 export function poiCandidates(result) {
   if (Array.isArray(result?.poiFacilities)) {
-    return result.poiFacilities.filter(poi => poi && Object.hasOwn(poiCategoryStyles, poi.category));
+    return result.poiFacilities.filter(poi => poi && Object.hasOwn(poiCategoryStyles, poi.category))
+      .map(poi => ({ ...poi, rank: poiRank(poi) }));
   }
   const collection = result?.poiFacilities;
   if (collection?.coordType !== "bd09ll") return [];
@@ -35,7 +65,7 @@ export function poiCandidates(result) {
     typeof feature.properties?.id === "string" && Object.hasOwn(poiCategoryStyles, feature.properties.category),
   ).map((feature) => {
     const point = feature.properties.localPointMeters;
-    return { ...feature.properties, bd09: [...feature.geometry.coordinates],
+    return { ...feature.properties, rank: poiRank(feature.properties), bd09: [...feature.geometry.coordinates],
       point: Array.isArray(point) && point.length === 2 && point.every(Number.isFinite)
         ? [point[0], -point[1]] : null };
   });

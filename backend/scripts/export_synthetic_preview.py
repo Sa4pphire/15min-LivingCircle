@@ -31,6 +31,8 @@ def main() -> None:
     if args.region_id and (args.legacy or not re.fullmatch(r'[a-z0-9_-]+', args.region_id)):
         raise ValueError('--region-id 需要有效标识，且不能与 --legacy 一起使用')
     region = None if args.legacy else load_region(REPO_ROOT/'data/regions'/args.region_id) if args.region_id else load_region()
+    if region is not None and region.is_chunked:
+        raise ValueError('分块区域包是发布数据，请在原始 v1 制作包中重建后重新导出')
     source = region.file('sourceGraph') if region else REPO_ROOT / "frontend/src/data/demoRoadGraph.local.json"
     context = region.file('context') if region else REPO_ROOT / "frontend/src/data/demoContext.extended.wgs84.json"
     args.annotations = args.annotations or (region.file('annotations') if region else

@@ -15,6 +15,14 @@ export function validAgentContext(context) {
     && Number.isInteger(context.resultRevision) && context.resultRevision >= 0;
 }
 
+export function validAgentScope(scope) {
+  return typeof scope?.regionId === 'string' && Boolean(scope.regionId) && ['real', 'synthetic'].includes(scope.mode);
+}
+
+export function sameAgentScope(first, second) {
+  return validAgentScope(first) && validAgentScope(second) && first.regionId === second.regionId && first.mode === second.mode;
+}
+
 export function sameAgentContext(first, second) {
   return validAgentContext(first) && validAgentContext(second)
     && ['regionId', 'mode', 'analysisId', 'resultRevision'].every(key => first[key] === second[key]);
@@ -64,25 +72,89 @@ export async function requestAgentStatus(options = {}) {
   return { enabled: data.enabled, configured: data.configured };
 }
 
-export async function requestAgentChat({ message, conversationId, context }, options = {}) {
-  if (!validAgentContext(context)) {
-    throw new AgentClientError('ANALYSIS_NOT_READY', '请先在地图选点并完成一次生活圈分析。');
+function validPlace(place) {
+  return typeof place?.id === 'string' && Boolean(place.id) && typeof place.name === 'string' && Boolean(place.name)
+    && typeof place.address === 'string' && ['bd09ll', 'wgs84ll'].includes(place.coordType)
+    && Number.isFinite(place.lng) && Math.abs(place.lng) <= 180 && Number.isFinite(place.lat) && Math.abs(place.lat) < 85;
+}
+
+function validNavigation(navigation, scope) {
+  return /^[a-f0-9]{32}$/.test(navigation?.planId) && sameAgentScope(navigation.scope, scope)
+    && ['ready', 'needs_selection'].includes(navigation.status)
+    && ['originCandidates', 'destinationCandidates'].every(key => Array.isArray(navigation[key])
+      && navigation[key].length > 0 && navigation[key].length <= 5 && navigation[key].every(validPlace))
+    && [['originCandidates', 'selectedOriginId'], ['destinationCandidates', 'selectedDestinationId']]
+      .every(([list, selected]) => navigation[selected] == null ? navigation.status !== 'ready'
+        : navigation[list].some(place => place.id === navigation[selected]));
+}
+
+function validJourneyStart(action, scope) {
+  return action?.type === 'start_journey' && /^[a-f0-9]{32}$/.test(action.planId)
+    && sameAgentScope(action.scope, scope) && validPlace(action.origin) && validPlace(action.destination);
+}
+
+export async function requestAgentChat({ message, conversationId, context = null, scope = context }, options = {}) {
+  if (!validAgentScope(scope) || (context !== null && (!validAgentContext(context) || !sameAgentScope(context, scope)))) {
+    throw new AgentClientError('AGENT_CONTEXT_CHANGED', '当前地图信息无效，请重新打开区域。');
   }
   const data = await requestJson('/api/v1/agent/chat', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, conversationId: conversationId || null, context }),
+    body: JSON.stringify({ message, conversationId: conversationId || null, context, scope: { regionId: scope.regionId, mode: scope.mode } }),
   }, { ...options, timeoutMs: 110_000 });
-  if (!sameAgentContext(data?.context, context) || typeof data.conversationId !== 'string' || !data.conversationId
+  if (!(context === null ? data?.context === null : sameAgentContext(data?.context, context))
+      || !sameAgentScope(data?.scope, scope) || typeof data.conversationId !== 'string' || !data.conversationId
       || typeof data.reply !== 'string' || !data.reply.trim() || !Array.isArray(data.facilities)
       || data.facilities.length > 30 || data.facilities.some(item => typeof item?.id !== 'string' || !item.id
         || typeof item.name !== 'string' || !item.name)) {
     throw new AgentClientError('AGENT_INVALID_RESPONSE', '助手返回的回答与当前分析不一致，请重新提问。');
   }
-  if (data.mapAction != null && (data.mapAction.type !== 'show_route'
+  if (data.navigation != null && !validNavigation(data.navigation, scope)) {
+    throw new AgentClientError('AGENT_INVALID_RESPONSE', '助手返回的地点候选无效，请重新提问。');
+  }
+  if (data.mapAction?.type === 'start_journey') {
+    if (!validJourneyStart(data.mapAction, scope) || data.navigation?.planId !== data.mapAction.planId
+        || data.navigation.selectedOriginId !== data.mapAction.origin.id
+        || data.navigation.selectedDestinationId !== data.mapAction.destination.id) {
+      throw new AgentClientError('AGENT_INVALID_RESPONSE', '助手返回的起终点与当前地图不一致。');
+    }
+  } else if (data.mapAction != null && (!validAgentContext(context) || data.mapAction.type !== 'show_route'
       || typeof data.mapAction.poiId !== 'string' || !data.mapAction.poiId
       || data.mapAction.route?.poiId !== data.mapAction.poiId
       || data.mapAction.route?.analysisId !== context.analysisId || data.mapAction.route.status !== 'ready')) {
     throw new AgentClientError('AGENT_INVALID_RESPONSE', '助手返回的路线与当前分析不一致。');
+  }
+  return data;
+}
+
+export async function requestAgentJourneySelection({ conversationId, planId, scope, originId, destinationId }, options = {}) {
+  if (!validAgentScope(scope) || !/^[a-f0-9]{32}$/.test(planId)) {
+    throw new AgentClientError('AGENT_CONTEXT_CHANGED', '这份地点候选已失效，请重新提问。');
+  }
+  const data = await requestJson('/api/v1/agent/journeys/select', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversationId, planId, scope, originId, destinationId }),
+  }, { ...options, timeoutMs: 110_000 });
+  if (data.conversationId !== conversationId || !validNavigation(data.navigation, scope)
+      || data.navigation.planId !== planId || !validJourneyStart(data.mapAction, scope) || data.mapAction.planId !== planId
+      || data.mapAction.origin.id !== originId || data.mapAction.destination.id !== destinationId) {
+    throw new AgentClientError('AGENT_INVALID_RESPONSE', '所选地点无法用于当前地图，请重新提问。');
+  }
+  return data;
+}
+
+export async function requestAgentJourneyRoute({ conversationId, planId, context }, options = {}) {
+  if (!validAgentContext(context)) throw new AgentClientError('ANALYSIS_NOT_READY', '起点分析尚未完成。');
+  const data = await requestJson('/api/v1/agent/journeys/route', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversationId, planId, context }),
+  }, { ...options, timeoutMs: 110_000 });
+  const action = data.mapAction;
+  if (data.conversationId !== conversationId || !sameAgentContext(data.context, context)
+      || typeof data.reply !== 'string' || action?.type !== 'show_journey_route' || action.planId !== planId
+      || !sameAgentContext(action.context, context) || !validPlace(action.origin) || !validPlace(action.destination)
+      || action.route?.analysisId !== context.analysisId || action.route?.poiId !== action.destination.id
+      || action.route?.status !== 'ready') {
+    throw new AgentClientError('AGENT_INVALID_RESPONSE', '路线与当前起点或终点不一致。');
   }
   return data;
 }

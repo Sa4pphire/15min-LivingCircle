@@ -4,9 +4,12 @@ import sqlite3
 
 from .baidu.errors import BaiduApiError
 from .engine import EngineError
+from .graph_limits import GraphLimitExceeded
 
 
 def analysis_error_code(exc: Exception) -> str:
+    if isinstance(exc, GraphLimitExceeded):
+        return exc.code
     if isinstance(exc, EngineError):
         return exc.code
     if isinstance(exc, BaiduApiError):

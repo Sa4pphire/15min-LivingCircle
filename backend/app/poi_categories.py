@@ -10,6 +10,21 @@ CATEGORIES = {
 }
 
 
+DEFAULT_RANKS = {"education": 1, "healthcare": 1, "public_service": 1,
+                 "shopping": 2, "dining": 3}
+
+
+def poi_rank(item):
+    """Lower ranks appear earlier; derive defaults before filtering categories."""
+    if 'rank' in item:
+        rank = item['rank']
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank not in (1, 2, 3):
+            raise ValueError('POI rank 必须是 1、2 或 3 的整数')
+        return rank
+    categories = item.get('categories') or [item.get('category')]
+    return min((DEFAULT_RANKS.get(category, 3) for category in categories), default=3)
+
+
 def cached_categories(item):
     """Recover categories from names/tags when old hashed caches omit queries.
 

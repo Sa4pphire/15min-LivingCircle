@@ -97,7 +97,7 @@ def editor_region(region_id: str | None = None, root: Path | None = None):
     identity = region_id or settings.region_id
     if not re.fullmatch(r'[a-z0-9_-]+', identity):
         raise ValueError('区域标识无效')
-    region = load_region(root / 'data/regions' / identity)
+    region = load_region(root / 'data/regions' / identity, verify_chunks=False)
     if region.manifest['id'] != identity:
         raise ValueError('区域目录名与清单标识不一致')
     return region
@@ -107,9 +107,13 @@ def editor_paths(root: Path = REPO_ROOT, region_id: str | None = None) -> tuple[
     package = root / 'data/regions' / (region_id or settings.region_id)
     if region_id:
         region = editor_region(region_id, root)
+        if region.is_chunked:
+            raise ValueError('分块区域包是发布数据，请在原始 v1 制作包中编辑后重新导出分块版本')
         return tuple(region.file(key) for key in ('network', 'annotations', 'sourceGraph', 'context'))
     if (package / 'manifest.json').is_file():
-        region = load_region(package)
+        region = load_region(package, verify_chunks=False)
+        if region.is_chunked:
+            raise ValueError('分块区域包是发布数据，请在原始 v1 制作包中编辑后重新导出分块版本')
         return tuple(region.file(key) for key in ('network', 'annotations', 'sourceGraph', 'context'))
     return (root / 'data/networks/synthetic-preview.json',
             root / 'data/networks/synthetic-preview.annotations.json',
@@ -411,8 +415,9 @@ def save_context(payload: ContextSave, root: Path, region_id: str | None = None)
                 read_editor(root,identity)['revision'] != payload.revision):
             raise HTTPException(409,detail={'message':'区域已更新或预览已过期，请重新生成轮廓'})
         context = record['context']
-        origin_key = 'originWgs84' if 'originWgs84' in region.graph() else 'originBd09'
-        origin = region.graph()[origin_key]
+        header = region.graph_header()
+        origin_key = 'originWgs84' if 'originWgs84' in header else 'originBd09'
+        origin = header[origin_key]
         if context.get(origin_key) != [origin['lng'],origin['lat']] or not context.get('features'):
             raise ValueError('轮廓原点或几何数据无效')
         context_path, manifest_path = region.file('context'),region.root/'manifest.json'

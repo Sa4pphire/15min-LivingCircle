@@ -1,9 +1,13 @@
 #include "isochrone/json_io.hpp"
+#include "isochrone/input_limits.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
+#include <type_traits>
 
 namespace isochrone {
 namespace {
@@ -46,9 +50,24 @@ std::string escape_json(const std::string_view value) {
 }  // namespace
 
 std::string read_all(std::istream& input) {
-  std::ostringstream buffer;
-  buffer << input.rdbuf();
-  return buffer.str();
+  std::string bytes;
+  std::array<char, 8192> buffer{};
+  for (;;) {
+    // The extra byte distinguishes an exactly-sized input from an oversized
+    // stream without reading or retaining the rest of that stream.
+    const std::size_t remaining = input_limits::kMaxJsonBytes - bytes.size();
+    const std::size_t count = std::min(buffer.size(), remaining + 1);
+    input.read(buffer.data(), static_cast<std::streamsize>(count));
+    const std::size_t received = static_cast<std::size_t>(input.gcount());
+    if (received > remaining) {
+      throw std::invalid_argument("engine input is too large");
+    }
+    if (input.bad() || (input.fail() && !input.eof())) {
+      throw std::runtime_error("Failed to read engine input.");
+    }
+    bytes.append(buffer.data(), received);
+    if (input.eof()) return bytes;
+  }
 }
 
 bool has_non_whitespace(const std::string_view input) {
@@ -62,9 +81,9 @@ bool has_non_whitespace(const std::string_view input) {
 
 std::string health_json() {
 #ifdef NDEBUG
-  return R"({"status":"ok","engine":"isochrone_engine","schemaVersion":2,"buildMode":"Release","facilitiesOnly":true,"walkway":true})";
+  return R"({"status":"ok","engine":"isochrone_engine","schemaVersion":2,"buildMode":"Release","facilitiesOnly":true,"walkway":true,"route":true})";
 #else
-  return R"({"status":"ok","engine":"isochrone_engine","schemaVersion":2,"buildMode":"Debug","facilitiesOnly":true,"walkway":true})";
+  return R"({"status":"ok","engine":"isochrone_engine","schemaVersion":2,"buildMode":"Debug","facilitiesOnly":true,"walkway":true,"route":true})";
 #endif
 }
 
@@ -216,6 +235,7 @@ std::string serialize_engine_result(const EngineResult& result) {
   if (result.facility_route) {
     const auto& route = *result.facility_route;
     output << ",\"facilityRoute\":{\"facilityId\":\"" << escape_json(route.facility_id)
+           << "\",\"algorithm\":\"" << escape_json(route.algorithm)
            << "\",\"entranceId\":";
     if (route.entrance_id) output << '"' << escape_json(*route.entrance_id) << '"';
     else output << "null";
@@ -241,7 +261,7 @@ std::string serialize_engine_result(const EngineResult& result) {
     }
     output << "]}";
   }
-  output << ",\"diagnostics\":{\"reachableNodeCount\":"
+  output << ",\"diagnostics\":{\"searchScope\":\"analysis\",\"reachableNodeCount\":"
          << result.reachable_node_count
          << ",\"reachableCrossingCount\":"
          << result.reachable_crossing_count
@@ -265,6 +285,74 @@ std::string serialize_engine_result(const EngineResult& result) {
   output << "},\"buildMode\":\"Debug\"}}}";
 #endif
   return output.str();
+}
+
+std::string serialize_route_result(const RouteResult& result) {
+  std::ostringstream output;
+  output << std::setprecision(15);
+  const auto point = [&](Point p) { output << '[' << p.x << ',' << p.y << ']'; };
+  const auto path = [&](const std::vector<Point>& points) {
+    output << '[';
+    for (std::size_t i = 0; i < points.size(); ++i) {
+      if (i) output << ',';
+      point(points[i]);
+    }
+    output << ']';
+  };
+  output << "{\"schemaVersion\":2,\"success\":true,\"result\":{\"resultType\":\"route\","
+         << "\"snappedOriginMeters\":";
+  point(result.snapped_origin);
+  output << ",\"snapDistanceMeters\":" << result.snap_distance_meters
+         << ",\"originAccessSeconds\":" << result.origin_access_seconds;
+  const auto& route = result.route;
+  output << ",\"route\":{\"facilityId\":\"" << escape_json(route.facility_id)
+         << "\",\"algorithm\":\"" << escape_json(route.algorithm) << "\",\"entranceId\":";
+  if (route.entrance_id) output << '"' << escape_json(*route.entrance_id) << '"';
+  else output << "null";
+  output << ",\"connected\":" << (route.connected ? "true" : "false")
+         << ",\"travelTimeSeconds\":";
+  if (route.travel_time_seconds) output << *route.travel_time_seconds;
+  else output << "null";
+  output << ",\"lengthMeters\":" << route.length_meters
+         << ",\"crossingWaitSeconds\":" << route.crossing_wait_seconds
+         << ",\"pathMeters\":";
+  path(route.path);
+  output << ",\"segments\":[";
+  for (std::size_t i = 0; i < route.segments.size(); ++i) {
+    if (i) output << ',';
+    const auto& segment = route.segments[i];
+    output << "{\"edgeId\":\"" << escape_json(segment.edge_id)
+           << "\",\"kind\":\"" << escape_json(segment.kind)
+           << "\",\"travelTimeSeconds\":" << segment.travel_time_seconds
+           << ",\"pathMeters\":";
+    path(segment.path);
+    output << '}';
+  }
+  output << "]},\"diagnostics\":{\"searchScope\":\"route\",\"warnings\":[";
+  for (std::size_t i = 0; i < result.warnings.size(); ++i) {
+    if (i) output << ',';
+    output << '"' << escape_json(result.warnings[i]) << '"';
+  }
+  output << "],\"timingsMs\":{";
+  for (std::size_t i = 0; i < result.stage_timings_ms.size(); ++i) {
+    if (i) output << ',';
+    output << '"' << escape_json(result.stage_timings_ms[i].first) << "\":"
+           << result.stage_timings_ms[i].second;
+  }
+#ifdef NDEBUG
+  output << "},\"buildMode\":\"Release\"}}}";
+#else
+  output << "},\"buildMode\":\"Debug\"}}}";
+#endif
+  return output.str();
+}
+
+std::string serialize_computation_result(const ComputationResult& result) {
+  return std::visit([](const auto& value) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(value)>, RouteResult>)
+      return serialize_route_result(value);
+    else return serialize_engine_result(value);
+  }, result);
 }
 
 }  // namespace isochrone

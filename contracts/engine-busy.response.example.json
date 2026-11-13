@@ -1,0 +1,6 @@
+{
+  "detail": {
+    "code": "ENGINE_BUSY",
+    "message": "ENGINE_BUSY: 计算资源繁忙，请稍后重试"
+  }
+}

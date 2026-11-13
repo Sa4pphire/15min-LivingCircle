@@ -1,6 +1,7 @@
 """百度地图 Web API 客户端。"""
 
 import asyncio
+import hashlib
 import math
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 import httpx
 
 from ..settings import settings
-from ..cache import SharedBaiduCache
+from ..cache import create_shared_baidu_cache, call_cache, cache_backend_name
 from .errors import (
     BaiduApiError,
     BaiduAuthError,
@@ -26,6 +27,7 @@ class BaiduClient:
         cache_dir: Path | None = None,
         cache_enabled: bool | None = None,
         max_qps: float | None = None,
+        max_retries: int | None = None,
     ) -> None:
         self._ak = settings.baidu_server_ak if ak is None else ak
         self._cache_dir = cache_dir
@@ -36,8 +38,7 @@ class BaiduClient:
         self._request_limit = None
         # Mock transports need no real-world pacing unless the test opts in.
         self._max_qps = (settings.baidu_max_qps if transport is None else 0) if max_qps is None else max_qps
-        self._request_clock = 0.0
-        self._request_lock = asyncio.Lock()
+        self._max_retries = max(0, settings.baidu_max_retries if max_retries is None else max_retries)
         self.cache_stats = {"cacheHits": 0, "cacheMisses": 0, "stalePages": 0, "apiRequests": 0}
         self.cache_fetched_times = []
         self._http = httpx.AsyncClient(
@@ -54,7 +55,11 @@ class BaiduClient:
     def has_ak(self) -> bool:
         return bool(self._ak)
 
-    def enable_cache(self, cache: SharedBaiduCache) -> None:
+    @property
+    def cache_backend(self) -> str:
+        return cache_backend_name(self._cache) if self._cache_enabled else 'disabled'
+
+    def enable_cache(self, cache) -> None:
         """Use the same response cache as regular Python POI callers."""
         self._cache = cache
         self._cache_enabled = True
@@ -68,12 +73,24 @@ class BaiduClient:
         if self._max_qps <= 0:
             return
         if self._cache is not None:
+            # Retain the existing cache backend's cross-process coordination.
             await self._cache.wait_for_request_slot(settings.baidu_api_base_url, self._max_qps)
-        else:
-            async with self._request_lock:
-                loop = asyncio.get_running_loop()
-                await asyncio.sleep(max(0, self._request_clock - loop.time()))
-                self._request_clock = loop.time() + 1 / self._max_qps
+        # Navigation deliberately has no result cache. Coordinate all clients,
+        # including uncached V3 and cached V2 callers, before the actual send.
+        # The loop owns this small registry so shutdown does not leave locks
+        # bound to an old application/test event loop in module globals.
+        loop = asyncio.get_running_loop()
+        registry = getattr(loop, "_livingcircle_baidu_pacers", None)
+        if registry is None:
+            registry = {}
+            setattr(loop, "_livingcircle_baidu_pacers", registry)
+        key = (str(self._http.base_url), hashlib.sha256(self._ak.encode("utf-8")).digest())
+        if key not in registry:
+            registry[key] = {"lock": asyncio.Lock(), "next_request": 0.0}
+        pacer = registry[key]
+        async with pacer["lock"]:
+            await asyncio.sleep(max(0, pacer["next_request"] - loop.time()))
+            pacer["next_request"] = loop.time() + 1 / self._max_qps
 
     @staticmethod
     def _legacy_request(path: str, params: dict):
@@ -140,7 +157,7 @@ class BaiduClient:
                     raise BaiduApiError("已达到本次 POI 请求预算，未继续调用 API")
                 self.cache_stats["apiRequests"] += 1
                 try:
-                    for attempt in range(max(0, settings.baidu_max_retries) + 1):
+                    for attempt in range(self._max_retries + 1):
                         if attempt:
                             # A retry is another HTTP request, so it must retain
                             # this project's shared QPS and request-budget limits.
@@ -157,7 +174,7 @@ class BaiduClient:
                         try:
                             return await self._request_json(path, params)
                         except BaiduTransientError:
-                            if attempt >= max(0, settings.baidu_max_retries):
+                            if attempt >= self._max_retries:
                                 raise
                             await asyncio.sleep(0.25 * (attempt + 1))
                 except (BaiduAuthError, BaiduQuotaError) as exc:
@@ -167,7 +184,7 @@ class BaiduClient:
         if not self._cache_enabled:
             return None if cache_only else await fetch()
         if self._cache is None:
-            self._cache = SharedBaiduCache(
+            self._cache = await asyncio.to_thread(create_shared_baidu_cache,
                 self._cache_dir or settings.analysis_cache_dir,
                 None if self._cache_dir else settings.poi_cache_path)
         ttl = settings.poi_cache_ttl_hours * 3600 if path == "/place/v2/search" else settings.cache_ttl_hours * 3600
@@ -176,11 +193,11 @@ class BaiduClient:
         parameters = {"provider": settings.baidu_api_base_url, "path": path, "params": params}
         legacy = self._legacy_request(path, params)
         if legacy and not refresh:
-            self._cache.migrate_legacy(parameters,
+            await call_cache(self._cache, 'migrate_legacy', parameters,
                                       {"provider": settings.baidu_api_base_url, "version": 1, **legacy[0]},
                                       legacy[1], ttl)
         if cache_only:
-            cached = self._cache.peek(parameters, ttl_seconds=ttl)
+            cached = await call_cache(self._cache, 'peek', parameters, ttl_seconds=ttl)
             if cached is None:
                 return None
             value, fetched = cached

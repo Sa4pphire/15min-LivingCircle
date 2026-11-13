@@ -44,6 +44,7 @@ function normalizeSampledReport(report, candidate) {
 
   return {
     source: "baidu-sampled-idw",
+    packageVersionId: report.packageVersionId ?? null,
     coordinateSystem: "bd09ll",
     displayArea: { type: "polygon", geometry: report.isochrone },
     fallbackDisplayArea: { type: "polygon", geometry: fallbackGeometry },
@@ -90,7 +91,7 @@ async function readResponse(response) {
 // 提交一个选点，然后轮询到“完成”或“失败”。
 export async function requestSampledMapAnalysis(
   candidate,
-  { signal, fetchImpl = fetch, regionId } = {},
+  { signal, fetchImpl = fetch, regionId, packageVersionId } = {},
 ) {
   if (![candidate?.lng, candidate?.lat,
     candidate?.local?.x, candidate?.local?.y].every(Number.isFinite)) {
@@ -108,6 +109,7 @@ export async function requestSampledMapAnalysis(
       },
       minutes: 15,
       ...(regionId ? { regionId } : {}),
+      ...(packageVersionId ? { packageVersionId } : {}),
     }),
     signal,
   }));
@@ -124,6 +126,9 @@ export async function requestSampledMapAnalysis(
     ));
 
     if (state.status === "completed") {
+      if (packageVersionId && state.result?.packageVersionId !== packageVersionId) {
+        throw new Error("区域数据版本与分析结果不一致，请重新选择区域。");
+      }
       return { ...normalizeSampledReport(state.result, candidate), analysisId: accepted.analysisId,
         resultRevision: state.resultRevision };
     }

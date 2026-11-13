@@ -89,20 +89,22 @@ int main(int argc, char* argv[]) {
         : isochrone::parse_engine_input(input);
     const double input_parse_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - parse_started).count();
-    isochrone::EngineResult result =
-        isochrone::compute_reachability(request);
-    result.stage_timings_ms.emplace_back("inputParse", input_parse_ms);
+    auto result = isochrone::compute(request);
+    std::visit([&](auto& value) {
+      value.stage_timings_ms.emplace_back("inputParse", input_parse_ms);
+    }, result);
     if (network_file) {
-      result.warnings.push_back("SYNTHETIC_NETWORK_NOT_REAL_WORLD");
+      auto& analysis = std::get<isochrone::EngineResult>(result);
+      analysis.warnings.push_back("SYNTHETIC_NETWORK_NOT_REAL_WORLD");
       if (local_experiment && request.request.service_categories.empty()) {
-        result.warnings.push_back("LOCAL_FACILITY_DATA_NOT_PROVIDED");
+        analysis.warnings.push_back("LOCAL_FACILITY_DATA_NOT_PROVIDED");
       }
       if (local_experiment && request.request.local_experiment->topology_status != "verified" &&
           request.request.local_experiment->boundary_node_ids.empty()) {
-        result.warnings.push_back("LOCAL_BOUNDARY_NOT_MARKED");
+        analysis.warnings.push_back("LOCAL_BOUNDARY_NOT_MARKED");
       }
     }
-    std::cout << isochrone::serialize_engine_result(result) << '\n';
+    std::cout << isochrone::serialize_computation_result(result) << '\n';
     return 0;
   } catch (const isochrone::OriginNotOnWalkway& error) {
     std::cout << isochrone::error_json("ORIGIN_NOT_ON_WALKWAY", error.what())

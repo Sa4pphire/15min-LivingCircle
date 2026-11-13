@@ -1,0 +1,17 @@
+{
+  "analysisId": "example-queue-timeout",
+  "status": "failed",
+  "progress": {
+    "stage": "failed",
+    "percent": 100
+  },
+  "result": null,
+  "error": "QUEUE_TIMEOUT: 排队等待达到30秒，任务未执行",
+  "errorCode": "QUEUE_TIMEOUT",
+  "resultRevision": 0,
+  "poiStatus": "not_requested",
+  "timingsMs": {
+    "networkLoad": 34.676,
+    "queueWait": 30005.0
+  }
+}

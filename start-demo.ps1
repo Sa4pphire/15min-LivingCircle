@@ -1,20 +1,30 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('run', 'start', 'stop', 'restart', 'status', 'check')]
+    [ValidateSet('run', 'start', 'stop', 'restart', 'status', 'check',
+                 'db-start', 'db-status', 'db-init', 'db-backfill', 'db-import', 'db-cache-import')]
     [string]$Action = 'run',
     [switch]$BuildEngine,
     [ValidateSet('Debug', 'Release')][string]$EngineConfiguration = 'Debug',
     [string]$LocalNetworkPath,
     [ValidateRange(1024, 65535)][int]$BackendPort = 8000,
     [ValidateRange(1024, 65535)][int]$FrontendPort = 5173,
-    [ValidateRange(1024, 65535)][int]$EditorPort = 5174
+    [ValidateRange(1024, 65535)][int]$EditorPort = 5174,
+    [ValidateSet('external', 'docker', 'service')][string]$MySqlMode,
+    [string]$MySqlService,
+    [string]$MySqlEnvFile = '.env.mysql',
+    [ValidatePattern('^[a-z0-9][a-z0-9_-]*$')][string]$MySqlProject = 'vct-mysql',
+    [ValidateRange(1, 300)][int]$DatabaseTimeoutSeconds = 60,
+    [string]$RegionDirectory,
+    [string]$CacheJsonDirectory,
+    [string]$LegacySqlitePath
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSCommandPath))
 $frontendDir = Join-Path $repoRoot 'frontend'
 $python = Join-Path $repoRoot '.venv/Scripts/python.exe'
+$databaseHelper = Join-Path $repoRoot 'backend/scripts/demo_database.py'
 $logDir = Join-Path $repoRoot 'data/cache'
 # Retain the original state location so restart can stop version-1 services.
 # The editor port can change on restart without losing the old process records.
@@ -77,7 +87,8 @@ function Test-ApiReady {
         if ($health.status -ne 'ok') { return $false }
         $region = Invoke-ApiJson "$apiUrl/api/v1/region"
         return $region.id -eq $regionConfiguration.regionId -and
-            $region.revision -eq $regionConfiguration.regionRevision
+            $region.revision -eq $regionConfiguration.regionRevision -and
+            $region.packageVersionId -eq $regionConfiguration.packageVersionId
     }
     catch { return $false }
 }
@@ -121,7 +132,7 @@ function Get-MatchingProcess($record) {
 function Read-ServiceState {
     if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) { return $null }
     $state = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($state.version -notin @(1, 2) -or $state.repoRoot -ne $repoRoot -or
+    if ($state.version -notin @(1, 2, 3) -or $state.repoRoot -ne $repoRoot -or
         $state.backendPort -ne $BackendPort -or $state.frontendPort -ne $FrontendPort) {
         throw "Invalid launcher state: $statePath. No process was stopped."
     }
@@ -185,14 +196,19 @@ function Stop-Service {
     }
     Stop-TrackedProcesses $state.processes
     Remove-Item -LiteralPath $statePath -Force
-    Write-Host 'Stopped only the processes recorded by this launcher.'
+    Write-Host 'Stopped only the application processes recorded by this launcher. MySQL remains running.'
 }
 
 function Get-ConfigurationFingerprint([string]$localPath, [string]$syntheticPath,
                                       [string[]]$regionFiles) {
     $files = @(
-        Get-Item -LiteralPath $PSCommandPath, $localPath, $syntheticPath
-        Get-Item -LiteralPath $regionFiles
+        Get-Item -LiteralPath $PSCommandPath, $databaseHelper
+        foreach ($path in @($localPath, $syntheticPath) + @($regionFiles)) {
+            if ($path) { Get-Item -LiteralPath $path }
+        }
+        foreach ($path in @((Join-Path $repoRoot '.env'), (Join-Path $repoRoot 'backend/.env'))) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Get-Item -LiteralPath $path }
+        }
         Get-ChildItem -LiteralPath (Join-Path $repoRoot 'backend/app') -File -Filter '*.py'
         Get-ChildItem -LiteralPath (Join-Path $repoRoot 'cpp-engine/src') -File -Filter '*.cpp'
         Get-ChildItem -LiteralPath (Join-Path $repoRoot 'cpp-engine/include') -Recurse -File
@@ -203,7 +219,59 @@ function Get-ConfigurationFingerprint([string]$localPath, [string]$syntheticPath
     $description = $files | Sort-Object FullName -Unique | ForEach-Object {
         "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)"
     }
-    return Get-TextHash (($description -join ";") + "|local=$localPath|synthetic=$syntheticPath")
+    return Get-TextHash (($description -join ";") + "|local=$localPath|synthetic=$syntheticPath" +
+        "|version=$($regionConfiguration.packageVersionId)|editor=$($regionConfiguration.editorEnabled)" +
+        "|database=$($databaseConfiguration.mode)|storage=$($databaseConfiguration.storageBackend)" +
+        "|provider=$($databaseConfiguration.providerCacheBackend)|dbhost=$($databaseConfiguration.host):$($databaseConfiguration.port)")
+}
+
+function Invoke-DatabaseHelper([string[]]$Arguments) {
+    $output = & $python -B $databaseHelper @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        # status distinguishes a failed connection from connected-but-not-ready.
+        if ($output) { $output | ConvertFrom-Json | Format-List | Out-Host }
+        throw 'Database preparation failed; see the preceding diagnostic.'
+    }
+    return ($output | ConvertFrom-Json)
+}
+
+function Start-DemoDatabase {
+    switch ($databaseConfiguration.mode) {
+        'docker' {
+            $docker = Get-Command docker -ErrorAction SilentlyContinue
+            if (-not $docker) { throw 'Docker is unavailable. Start Docker Desktop, or choose -MySqlMode external/service.' }
+            $envPath = Get-FullRepoPath $MySqlEnvFile
+            $compose = Invoke-DatabaseHelper @('docker-config', '--env-file', $envPath)
+            New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+            # Keep the existing Compose project and named volume. Never run down -v.
+            $networks = & $docker.Source network ls --format '{{.Name}}'
+            if ($LASTEXITCODE -ne 0) { throw 'Docker is not ready. Start Docker Desktop and retry.' }
+            if ($compose.network -notin @($networks)) {
+                Start-LoggedProcess $docker.Source @('network', 'create', $compose.network) $repoRoot 'mysql-network' -Wait | Out-Null
+            }
+            Start-LoggedProcess $docker.Source @('compose', '--env-file', $envPath, '-p', $MySqlProject,
+                '-f', (Join-Path $repoRoot 'deploy/mysql.compose.yml'),
+                '-f', (Join-Path $repoRoot 'deploy/mysql.local.compose.yml'),
+                'up', '-d', 'mysql') $repoRoot 'mysql-start' -Wait | Out-Null
+        }
+        'service' {
+            if ($databaseConfiguration.host -notin @('127.0.0.1', 'localhost', '::1')) {
+                throw 'Windows service startup requires a local MYSQL_HOST.'
+            }
+            $serviceName = $databaseConfiguration.serviceName
+            if (-not $serviceName -or $serviceName -notmatch '^[A-Za-z0-9_.-]+$') {
+                throw 'Set DEMO_MYSQL_SERVICE or -MySqlService to the exact installed Windows service name.'
+            }
+            $databaseService = Get-Service -Name $serviceName -ErrorAction Stop
+            if ($databaseService.Status -ne 'Running') {
+                Microsoft.PowerShell.Management\Start-Service -InputObject $databaseService -ErrorAction Stop
+            }
+        }
+        'external' { Write-Host 'Using the configured existing MySQL instance.' }
+        default { throw 'DEMO_MYSQL_MODE must be external, docker or service.' }
+    }
+    Write-Host "Waiting for authenticated MySQL access (up to $DatabaseTimeoutSeconds seconds)..."
+    Invoke-DatabaseHelper @('wait', '--timeout', $DatabaseTimeoutSeconds.ToString()) | Out-Null
 }
 
 function Quote-NativeArgument([string]$value) {
@@ -223,27 +291,56 @@ function Start-LoggedProcess([string]$executable, [string[]]$arguments, [string]
         WindowStyle = 'Hidden'; PassThru = $true
         RedirectStandardOutput = $stdout; RedirectStandardError = $stderr
     }
-    if ($Wait) { $options.Wait = $true }
     $process = Start-Process @options
-    if (-not $Wait) {
-        # Cache the handle before Refresh: PowerShell 5.1 can otherwise lose ExitCode.
-        $null = $process.Handle
-    }
+    # Cache the handle before waiting/Refresh: PowerShell 5.1 can otherwise lose ExitCode.
+    $null = $process.Handle
     if ($Wait) {
+        # Wait for the command itself. Start-Process -Wait also waits for descendants,
+        # including build helpers that may stay alive after CMake has finished.
+        $process.WaitForExit()
+        $process.Refresh()
         if ($process.ExitCode -ne 0) {
-            $tail = Get-Content -LiteralPath $stderr -Tail 15 -ErrorAction SilentlyContinue
-            throw ("$role failed (exit $($process.ExitCode)). Log: $stderr" +
-                [Environment]::NewLine + ($tail -join [Environment]::NewLine))
+            # MSBuild writes compiler failures to stdout; stderr can be empty.
+            $details = @("$role failed (exit $($process.ExitCode)).",
+                "stdout log: $stdout", "stderr log: $stderr")
+            foreach ($log in @($stdout, $stderr)) {
+                # Read UTF-8 logs explicitly: Windows PowerShell 5.1 otherwise
+                # treats BOM-less output as ANSI and garbles localized diagnostics.
+                $tail = @(Get-Content -LiteralPath $log -Encoding UTF8 -Tail 20 -ErrorAction SilentlyContinue)
+                if ($tail.Count -gt 0) {
+                    $details += "Last lines of ${log}:"
+                    $details += $tail
+                }
+            }
+            throw ($details -join [Environment]::NewLine)
         }
+        Write-Host "$role completed."
     } else { Write-Host "$role log: $stderr" }
     return $process
 }
 
 function Resolve-Engine {
+    # Match the default CMake CLI: geometry + core + JSON adapter + main.
+    # Do not glob src/*.cpp: the optional graph_snapshot_loader.cpp needs OpenSSL
+    # and is deliberately excluded from the default CLI target.
+    $cliSourceNames = @(
+        'grid.cpp', 'idw.cpp', 'marching_squares.cpp', 'road_enclosure.cpp',
+        'ring_builder.cpp', 'simplify.cpp',
+        'engine.cpp', 'route.cpp', 'road_graph.cpp', 'graph_snapshot.cpp', 'path_geometry.cpp',
+        'origin_snap.cpp', 'input_validation.cpp', 'graph_builder.cpp',
+        'shortest_path.cpp', 'facility_analysis.cpp', 'reachability.cpp',
+        'display_geometry.cpp', 'coverage_analysis.cpp',
+        'json_io.cpp', 'json_parser.cpp', 'main.cpp'
+    )
+    $cliSources = @($cliSourceNames | ForEach-Object {
+        Get-Item -LiteralPath (Join-Path $repoRoot "cpp-engine/src/$_")
+    })
     $sources = @(
-        Get-ChildItem -LiteralPath (Join-Path $repoRoot 'cpp-engine/src') -File -Filter '*.cpp'
+        $cliSources
         Get-ChildItem -LiteralPath (Join-Path $repoRoot 'cpp-engine/include') -Recurse -File
         Get-Item -LiteralPath (Join-Path $repoRoot 'cpp-engine/CMakeLists.txt')
+        # Changes to this launcher's compile rules also require a fresh binary.
+        Get-Item -LiteralPath $PSCommandPath
     )
     $latestSource = ($sources | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
     $buildRoot = Join-Path $repoRoot "cpp-engine/build/demo-launcher/$EngineConfiguration"
@@ -271,12 +368,34 @@ function Resolve-Engine {
     if ($Action -eq 'check') { throw 'Engine is missing or out of date. Run start to rebuild it.' }
     New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
     $cmake = Get-Command cmake -ErrorAction SilentlyContinue
-    if ($cmake) {
+    $cmakePath = if ($cmake) { $cmake.Source } else { $null }
+    $cmakeGeneratorArguments = @()
+    if (-not $cmakePath) {
+        # VS Build Tools can be installed outside Program Files without putting
+        # its bundled CMake on PATH. Query the installer before falling back to GCC.
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $vsInstallations = @(& $vswhere -latest -version '[17.0,18.0)' -products '*' -requires `
+                Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath)
+            if ($LASTEXITCODE -eq 0 -and $vsInstallations.Count -gt 0) {
+                $vsInstallation = $vsInstallations[0].Trim()
+                $bundledCmake = Join-Path $vsInstallation 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
+                if (Test-Path -LiteralPath $bundledCmake -PathType Leaf) {
+                    $cmakePath = $bundledCmake
+                    $cmakeGeneratorArguments = @('-G', 'Visual Studio 17 2022', '-A', 'x64',
+                        "-DCMAKE_GENERATOR_INSTANCE=$vsInstallation")
+                }
+            }
+        }
+    }
+    if ($cmakePath) {
         $cmakeBuild = Join-Path $buildRoot 'cmake'
-        Write-Host "Building the $EngineConfiguration engine with CMake (isolated launcher build directory)..."
-        Start-LoggedProcess $cmake.Source @('-S', (Join-Path $repoRoot 'cpp-engine'), '-B',
-            $cmakeBuild, "-DCMAKE_BUILD_TYPE=$EngineConfiguration") $repoRoot 'cmake-configure' -Wait | Out-Null
-        Start-LoggedProcess $cmake.Source @('--build', $cmakeBuild, '--config', $EngineConfiguration,
+        Write-Host "Building the $EngineConfiguration engine with CMake: $cmakePath (isolated launcher build directory)..."
+        $configureArguments = @('-S', (Join-Path $repoRoot 'cpp-engine'), '-B',
+            $cmakeBuild, "-DCMAKE_BUILD_TYPE=$EngineConfiguration") + $cmakeGeneratorArguments
+        Start-LoggedProcess $cmakePath $configureArguments $repoRoot 'cmake-configure' -Wait | Out-Null
+        Start-LoggedProcess $cmakePath @('--build', $cmakeBuild, '--config', $EngineConfiguration,
             '--target', 'isochrone_engine') $repoRoot 'cmake-build' -Wait | Out-Null
         foreach ($path in @((Join-Path $cmakeBuild "$EngineConfiguration/isochrone_engine.exe"),
                             (Join-Path $cmakeBuild 'isochrone_engine.exe'))) {
@@ -294,10 +413,9 @@ function Resolve-Engine {
     $flags = if ($EngineConfiguration -eq 'Debug') { @('-O0', '-g') } else { @('-O2', '-DNDEBUG') }
     $arguments = @($standard) + $flags + @('-Wall', '-Wextra', '-Wpedantic',
         '-I', (Join-Path $repoRoot 'cpp-engine/include'))
-    $arguments += @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'cpp-engine/src') -File -Filter '*.cpp' |
-        Sort-Object Name | Select-Object -ExpandProperty FullName)
+    $arguments += @($cliSources | Select-Object -ExpandProperty FullName)
     $arguments += @('-o', $pending)
-    Write-Host 'CMake not found; building the current dependency-free engine with MinGW g++...'
+    Write-Host 'CMake not found; building the default CLI with MinGW g++ (no optional snapshot loader/OpenSSL)...'
     Start-LoggedProcess $compiler.Source $arguments $repoRoot 'gcc-build' -Wait | Out-Null
     Move-Item -LiteralPath $pending -Destination $output -Force
     return $output
@@ -375,10 +493,6 @@ function Test-AnalysisRoundTrip($request, [string]$endpoint, [string]$resultEndp
 $mutexKey = Get-TextHash "$repoRoot|$BackendPort|$FrontendPort"
 $mutex = New-Object System.Threading.Mutex($false, "Local\LivingCircleDemo-$mutexKey")
 try {
-    if ($Action -notin @('stop', 'status') -and
-        ($BackendPort -eq $FrontendPort -or $BackendPort -eq $EditorPort -or $FrontendPort -eq $EditorPort)) {
-        throw 'Backend, main page and editor ports must be different.'
-    }
     try { $lockHeld = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $lockHeld = $true }
     if (-not $lockHeld) { throw 'Another launcher command is in progress. Try again shortly.' }
     if ($Action -eq 'stop') { Stop-Service; return }
@@ -393,31 +507,99 @@ try {
                 Write-Host "${label}: $status (PID $($record.id))"
             }
             Write-Host "Main page: $frontendUrl/"
-            if ($state.version -eq 2) {
+            if ($state.version -eq 2 -or ($state.version -eq 3 -and $state.editorEnabled)) {
                 Write-Host "Network editor: http://127.0.0.1:$($state.editorPort)/"
-            } else {
+            } elseif ($state.version -eq 1) {
                 Write-Host 'Legacy two-service session. Run restart to add the separate editor page.'
             }
             Write-Host "Engine: $($state.engine)"
-            Write-Host "Local network: $($state.localNetwork)"
+            if ($state.graphStorage -eq 'chunks') {
+                Write-Host "Graph catalog: $($state.graphCatalog); region version: $($state.packageVersionId)"
+            } else { Write-Host "Local network: $($state.localNetwork)" }
+            if ($state.version -eq 3) {
+                Write-Host "Storage: $($state.storageBackend); MySQL mode: $($state.databaseMode) (launch configuration)."
+                Write-Host 'Use db-status to inspect the configured database now.'
+            }
         }
         Write-Host "Port $BackendPort listening: $(Test-PortOpen $BackendPort)"
         Write-Host "Port $FrontendPort listening: $(Test-PortOpen $FrontendPort)"
-        $reportedEditorPort = if ($state -and $state.version -eq 2) { [int]$state.editorPort } else { $EditorPort }
-        Write-Host "Editor port $reportedEditorPort listening: $(Test-PortOpen $reportedEditorPort)"
+        if (-not $state -or $state.version -ne 3 -or $state.editorEnabled) {
+            $reportedEditorPort = if ($state -and $state.version -ge 2) { [int]$state.editorPort } else { $EditorPort }
+            Write-Host "Editor port $reportedEditorPort listening: $(Test-PortOpen $reportedEditorPort)"
+        }
         return
     }
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "Required file missing: $python" }
+    if ($MySqlMode) { Set-LaunchEnvironment 'DEMO_MYSQL_MODE' $MySqlMode }
+    if ($MySqlService) { Set-LaunchEnvironment 'DEMO_MYSQL_SERVICE' $MySqlService }
+    $databaseConfiguration = Invoke-DatabaseHelper @('config')
+    if ($Action -like 'db-*') {
+        if ($Action -eq 'db-status') {
+            Invoke-DatabaseHelper @('status') | Format-List | Out-Host
+            return
+        }
+        if ($Action -eq 'db-import' -and -not $RegionDirectory) {
+            throw 'db-import requires -RegionDirectory pointing to the package to import and publish.'
+        }
+        if ($Action -eq 'db-cache-import') {
+            if (-not $CacheJsonDirectory -and -not $LegacySqlitePath) {
+                throw 'db-cache-import requires -CacheJsonDirectory and/or -LegacySqlitePath.'
+            }
+            $cacheState = Read-ServiceState
+            if ($cacheState -and @($cacheState.processes | Where-Object { $null -ne (Get-MatchingProcess $_) }).Count -gt 0) {
+                throw 'Stop this launcher before importing caches. Also stop any separately started file-cache writers.'
+            }
+        }
+        Start-DemoDatabase
+        $operation = switch ($Action) {
+            'db-init' { @('init') }
+            'db-backfill' { @('backfill') }
+            'db-import' { @('import-region', '--directory', (Get-FullRepoPath $RegionDirectory)) }
+            'db-cache-import' {
+                $options = @('import-cache')
+                if ($CacheJsonDirectory) { $options += @('--json-dir', (Get-FullRepoPath $CacheJsonDirectory)) }
+                if ($LegacySqlitePath) { $options += @('--legacy-sqlite', (Get-FullRepoPath $LegacySqlitePath)) }
+                $options
+            }
+        }
+        if ($operation) { Invoke-DatabaseHelper @($operation) | Format-List | Out-Host }
+        else { Write-Host 'MySQL is accepting authenticated connections. No schema or data was changed.' }
+        return
+    }
+    if ($BackendPort -eq $FrontendPort) {
+        throw 'Enabled backend, main page and editor ports must be different.'
+    }
+    if ($databaseConfiguration.storageBackend -eq 'mysql' -and $LocalNetworkPath) {
+        throw '-LocalNetworkPath is only available in file mode; MySQL mode uses the selected published region.'
+    }
+    if ($databaseConfiguration.databaseRequired) {
+        if ($Action -ne 'check') { Start-DemoDatabase }
+        Invoke-DatabaseHelper @('ready') | Out-Null
+    }
     if ($LocalNetworkPath) {
         Set-LaunchEnvironment 'LOCAL_EXPERIMENT_NETWORK_PATH' (Get-FullRepoPath $LocalNetworkPath)
     }
     $configurationText = & $python -B (Join-Path $repoRoot 'backend/scripts/demo_preflight.py') --paths-only
     if ($LASTEXITCODE -ne 0) { throw 'Region configuration failed; see the preceding error.' }
     $regionConfiguration = $configurationText | ConvertFrom-Json
+    # A published native package is read-only even when file-mode authoring is
+    # enabled globally. Resolve editor startup from the selected region.
+    $editorEnabled = [bool]$regionConfiguration.editorEnabled
+    if ($editorEnabled -and ($BackendPort -eq $EditorPort -or $FrontendPort -eq $EditorPort)) {
+        throw 'Enabled backend, main page and editor ports must be different.'
+    }
+    $chunkedFileRegion = $regionConfiguration.storageBackend -eq 'file' -and
+        $regionConfiguration.graphStorage -eq 'chunks'
+    if ($chunkedFileRegion -and $LocalNetworkPath) {
+        throw '-LocalNetworkPath requires a v1 single-file region; native v2 uses its published graph catalog.'
+    }
     $syntheticPath = $regionConfiguration.syntheticNetworkPath
     $localPath = $regionConfiguration.localNetworkPath
-    foreach ($path in @($python, (Join-Path $frontendDir 'node_modules/vite/bin/vite.js'),
-                         $localPath, $syntheticPath)) {
+    $requiredPaths = @($python, (Join-Path $frontendDir 'node_modules/vite/bin/vite.js'))
+    if ($regionConfiguration.storageBackend -eq 'file' -and -not $chunkedFileRegion) {
+        $requiredPaths += @($localPath, $syntheticPath)
+    }
+    foreach ($path in $requiredPaths) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required file missing: $path" }
     }
     $nodeCommand = Get-Command node -ErrorAction SilentlyContinue
@@ -429,17 +611,20 @@ try {
         $live = @($existing.processes | Where-Object { $null -ne (Get-MatchingProcess $_) })
         if ($live.Count -gt 0) {
             $livePrimary = @($live | Where-Object { $_.primary })
-            if ($livePrimary.Count -eq 3 -and $existing.version -eq 2 -and
+            $expectedCount = if ($editorEnabled) { 3 } else { 2 }
+            if ($livePrimary.Count -eq $expectedCount -and $existing.version -eq 3 -and
+                $existing.editorEnabled -eq $editorEnabled -and
                 $existing.editorPort -eq $EditorPort -and -not $BuildEngine -and
                 $existing.fingerprint -eq $fingerprint -and
-                (Test-ApiReady) -and (Test-FrontendReady) -and (Test-EditorReady)) {
+                (Test-ApiReady) -and (Test-FrontendReady) -and (-not $editorEnabled -or (Test-EditorReady))) {
                 Write-Host "Main page is already running: $frontendUrl/"
-                Write-Host "Network editor is already running: $editorUrl/"
+                if ($editorEnabled) { Write-Host "Network editor is already running: $editorUrl/" }
                 $keepServices = $true
                 return
             }
             if ($BuildEngine -or $existing.fingerprint -ne $fingerprint -or
-                $existing.version -ne 2 -or $existing.editorPort -ne $EditorPort) {
+                $existing.version -ne 3 -or $existing.editorPort -ne $EditorPort -or
+                $existing.editorEnabled -ne $editorEnabled) {
                 throw 'Source code, network or editor port configuration changed. Run restart to reload it.'
             }
             throw 'A managed service exited or is unhealthy. Check the logs and run restart.'
@@ -447,7 +632,9 @@ try {
         Remove-Item -LiteralPath $statePath -Force
     }
     if ($Action -ne 'check') {
-        foreach ($port in @($BackendPort, $FrontendPort, $EditorPort)) {
+        $applicationPorts = @($BackendPort, $FrontendPort)
+        if ($editorEnabled) { $applicationPorts += $EditorPort }
+        foreach ($port in $applicationPorts) {
             if (Test-PortOpen $port) {
                 throw "Port $port is occupied by a service not owned by this launcher. Stop it yourself or select other ports. It was NOT reused or stopped."
             }
@@ -458,9 +645,11 @@ try {
     Test-EngineContract $engine
     Set-LaunchEnvironment 'CPP_ENGINE_PATH' $engine
     Set-LaunchEnvironment 'REGION_ID' $regionConfiguration.regionId
-    Set-LaunchEnvironment 'SYNTHETIC_NETWORK_PATH' $syntheticPath
-    Set-LaunchEnvironment 'LOCAL_EXPERIMENT_NETWORK_PATH' $localPath
-    Set-LaunchEnvironment 'POI_MAP_ASSET_PATH' $regionConfiguration.poiMapAssetPath
+    if ($regionConfiguration.storageBackend -eq 'file' -and -not $chunkedFileRegion) {
+        Set-LaunchEnvironment 'SYNTHETIC_NETWORK_PATH' $syntheticPath
+        Set-LaunchEnvironment 'LOCAL_EXPERIMENT_NETWORK_PATH' $localPath
+        Set-LaunchEnvironment 'POI_MAP_ASSET_PATH' $regionConfiguration.poiMapAssetPath
+    }
     Set-LaunchEnvironment 'DEMO_BACKEND_PORT' $BackendPort.ToString()
     Set-LaunchEnvironment 'DEMO_FRONTEND_PORT' $FrontendPort.ToString()
     Set-LaunchEnvironment 'DEMO_EDITOR_PORT' $EditorPort.ToString()
@@ -469,12 +658,28 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Python/network preflight failed; see the preceding error.' }
     $preflight = $preflightText | ConvertFrom-Json
     Write-Host "Engine contract verified: $engine"
-    Write-Host "Region package verified: $($preflight.regionId)"
-    Write-Host "Local network: $localPath ($($preflight.localSource); no unverified real-world claims)"
-    if ($Action -eq 'check') { Write-Host 'Dependencies, network inputs and engine contract passed.'; return }
+    if ($chunkedFileRegion) {
+        Write-Host "Region catalog verified: $($preflight.regionId); graph chunks are validated when selected."
+        Write-Host "Graph catalog: $($preflight.graphCatalogPath); $($preflight.graphChunkCount) chunks, $($preflight.nodeCount) nodes, $($preflight.edgeCount) edges (catalog counts)."
+        Write-Host "Published region version: $($preflight.packageVersionId); editor is disabled."
+    } else { Write-Host "Region package verified: $($preflight.regionId)" }
+    if ($regionConfiguration.storageBackend -eq 'mysql') {
+        Write-Host "MySQL region version: $($preflight.packageVersionId); editor is disabled."
+    } elseif (-not $chunkedFileRegion) {
+        Write-Host "Local network: $localPath ($($preflight.localSource); no unverified real-world claims)"
+    }
+    if ($Action -eq 'check') {
+        if ($chunkedFileRegion) {
+            Write-Host 'Dependencies, region catalog and engine contract passed. No graph chunks or sample analyses were checked.'
+        } else { Write-Host 'Dependencies, network inputs and engine contract passed.' }
+        return
+    }
     $state = [pscustomobject]@{
-        version = 2; repoRoot = $repoRoot; backendPort = $BackendPort; frontendPort = $FrontendPort
-        editorPort = $EditorPort
+        version = 3; repoRoot = $repoRoot; backendPort = $BackendPort; frontendPort = $FrontendPort
+        editorPort = $EditorPort; editorEnabled = $editorEnabled
+        storageBackend = $regionConfiguration.storageBackend; databaseMode = $databaseConfiguration.mode
+        graphStorage = $regionConfiguration.graphStorage; graphCatalog = $regionConfiguration.graphCatalogPath
+        packageVersionId = $regionConfiguration.packageVersionId
         sessionId = [Guid]::NewGuid().ToString(); fingerprint = $fingerprint
         engine = $engine; localNetwork = $localPath; processes = @()
         regionId = $preflight.regionId; regionRevision = $preflight.regionRevision
@@ -491,11 +696,15 @@ try {
     $state.processes = $ownedProcesses
     Save-ServiceState $state
     Wait-ForReady { Test-FrontendReady } $frontend 'Vite frontend'
-    $editor = Start-LoggedProcess $nodeCommand.Source @((Join-Path $frontendDir 'scripts/demo-vite.mjs'), '--editor') $frontendDir 'editor'
-    $ownedProcesses += Get-ProcessRecord $editor 'editor' -Primary -Executable $nodeCommand.Source
-    $state.processes = $ownedProcesses
-    Save-ServiceState $state
-    Wait-ForReady { Test-EditorReady } $editor 'Vite network editor'
+    $applicationProcesses = @($backend, $frontend)
+    if ($editorEnabled) {
+        $editor = Start-LoggedProcess $nodeCommand.Source @((Join-Path $frontendDir 'scripts/demo-vite.mjs'), '--editor') $frontendDir 'editor'
+        $ownedProcesses += Get-ProcessRecord $editor 'editor' -Primary -Executable $nodeCommand.Source
+        $applicationProcesses += $editor
+        $state.processes = $ownedProcesses
+        Save-ServiceState $state
+        Wait-ForReady { Test-EditorReady } $editor 'Vite network editor'
+    }
     # Persist known descendants too, so an exited venv shim does not hide its Python child.
     $snapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
     $descendants = @()
@@ -506,14 +715,19 @@ try {
     $proxyHealth = Invoke-ApiJson "$frontendUrl/api/v1/health"
     if ($proxyHealth.status -ne 'ok') { throw 'Frontend proxy did not reach the healthy backend.' }
     $proxyRegion = Invoke-ApiJson "$frontendUrl/api/v1/region"
-    if ($proxyRegion.id -ne $preflight.regionId -or $proxyRegion.revision -ne $preflight.regionRevision) {
+    if ($proxyRegion.id -ne $preflight.regionId -or $proxyRegion.revision -ne $preflight.regionRevision -or
+        $proxyRegion.packageVersionId -ne $preflight.packageVersionId) {
         throw 'Frontend proxy did not load the configured region package.'
     }
-    Test-AnalysisRoundTrip $preflight.syntheticRequest 'synthetic-analyses' 'analyses' ''
-    Test-AnalysisRoundTrip $preflight.localRequest 'local-experiments' 'local-experiments' 'local_experiment'
-    Write-Host 'Verified: region package and frontend proxy -> Python -> C++, for both synthetic and local modes.'
+    if ($regionConfiguration.storageBackend -eq 'file' -and -not $chunkedFileRegion) {
+        Test-AnalysisRoundTrip $preflight.syntheticRequest 'synthetic-analyses' 'analyses' ''
+        Test-AnalysisRoundTrip $preflight.localRequest 'local-experiments' 'local-experiments' 'local_experiment'
+        Write-Host 'Verified: region package and frontend proxy -> Python -> C++, for both synthetic and local modes.'
+    } elseif ($chunkedFileRegion) {
+        Write-Host 'Native graph catalog and frontend proxy are ready. No graph chunks or sample analyses were checked.'
+    } else { Write-Host 'MySQL release headers and frontend proxy are ready. No sample analysis was submitted.' }
     Write-Host "Main page: $frontendUrl/"
-    Write-Host "Network editor: $editorUrl/"
+    if ($editorEnabled) { Write-Host "Network editor: $editorUrl/" }
     Write-Host 'These demo data do not establish a verified real-world facility report.'
     $mutex.ReleaseMutex()
     $lockHeld = $false
@@ -521,7 +735,7 @@ try {
         Write-Host 'Press Ctrl+C to stop the services started by this invocation.'
         while ($true) {
             Start-Sleep -Seconds 1
-            foreach ($service in @($backend, $frontend, $editor)) {
+            foreach ($service in $applicationProcesses) {
                 $service.Refresh()
                 if ($service.HasExited) { throw "Service process $($service.Id) exited." }
             }

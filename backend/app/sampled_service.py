@@ -1,12 +1,14 @@
 """为百度采样算法准备统一的 BD-09 中心点。"""
 
+import asyncio
 import math
 from typing import Any
 
 from .baidu.client import BaiduClient
 from .baidu.errors import BaiduApiError
 from .pois import CATEGORIES, PoiService
-from .region_package import load_region, load_region_by_id
+from .poi_categories import poi_rank
+from .region_access import resolve_region
 from .blind_zone_coverage import build_blind_zone_coverage, local_geometry_to_bd09
 from .representative_routes import collect_representative_routes
 from .route_sampling import collect_sampling_routes
@@ -22,9 +24,9 @@ from .sampled_geometry import (
 REPRESENTATIVE_ROUTES_PER_CATEGORY = 5
 
 
-async def _collect_rule_pois(client, center, radius, geometry, *, region_id=None):
+async def _collect_rule_pois(client, center, radius, geometry, *, region_id=None, region=None):
     """Reuse the existing five-category POI search and calibration rules."""
-    region = load_region_by_id(region_id) if region_id else load_region()
+    region = region or await asyncio.to_thread(resolve_region, region_id)
     service = PoiService(client=client, region=region)
     points = [point for polygon in geometry.get('coordinates', []) for ring in polygon for point in ring]
     bounds = None
@@ -36,10 +38,12 @@ async def _collect_rule_pois(client, center, radius, geometry, *, region_id=None
     records, info = await service.search(center, radius, CATEGORIES, bounds=bounds)
     project = None
     try:
-        graph = region.graph()
+        graph = region.graph_store.header if region.storage_backend == 'mysql' else await asyncio.to_thread(region.graph)
         key = 'originWgs84' if 'originWgs84' in graph else 'originBd09'
         project, alignment = await service.frame({'coordType': 'wgs84ll' if key == 'originWgs84' else 'bd09ll',
                                                   'regionId': region.manifest['id'],
+                                                  'packageVersionId': (region.storage_version if region.storage_backend == 'mysql'
+                                                                       else region.data_version),
                                                   key: graph[key]}, cache_only=True)
         info['alignment'] = alignment
     except (BaiduApiError, OSError, ValueError, KeyError):
@@ -52,6 +56,7 @@ async def _collect_rule_pois(client, center, radius, geometry, *, region_id=None
                          'properties': {'id': record['uid'], 'uid': record['uid'], 'name': record['name'],
                                         'address': record['address'], 'category': record['category'],
                                         'categories': categories, 'categoryLabel': CATEGORIES[record['category']]['label'],
+                                        'rank': poi_rank(record),
                                         'tag': record.get('tag', ''), 'source': 'baidu', 'coordType': 'bd09ll',
                                         'localPointMeters': project(point) if project else None,
                                         'modelReachable': None, 'modelTravelTimeSeconds': None,
@@ -67,7 +72,9 @@ async def run_sampled_analysis(
     threshold_seconds: float = 900.0,
     grid_step_meters: float = 100.0,
     region_id: str | None = None,
+    package_version_id: str | None = None,
 ) -> dict[str, Any]:
+    region = await asyncio.to_thread(resolve_region, region_id, package_version_id)
     if center.coordType == "bd09ll":
         bd09_center = (center.lng, center.lat)
     else:
@@ -96,7 +103,7 @@ async def run_sampled_analysis(
     if isochrone_radius:
         candidates, poi_info = await _collect_rule_pois(
             client, CenterPoint(lng=bd09_center[0], lat=bd09_center[1], coordType='bd09ll'),
-            search_radius, result['isochrone'], **({'region_id': region_id} if region_id else {}))
+            search_radius, result['isochrone'], region=region)
     else:
         candidates, poi_info = [], {'status': 'unavailable', 'categories': [], 'error': 'EMPTY_ISOCHRONE'}
     candidate_features = candidates
@@ -197,5 +204,6 @@ async def run_sampled_analysis(
     }
     if region_id:
         result['regionId'] = region_id
+    result['packageVersionId'] = region.storage_version if region.storage_backend == 'mysql' else region.data_version
 
     return result

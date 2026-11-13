@@ -4,12 +4,15 @@ No Baidu calls or mutations of the saved road-network file. Synthetic preview
 may estimate a straight parcel connector when no bound entrance is available.
 """
 from collections import OrderedDict
+import asyncio
 import math
 
 from .engine import run_engine
-from .network import _to_map_coordinate, _valid_xy
+from .network import _local_point, _to_map_coordinate, _valid_xy
 from .pois import _projection
+from .schemas import CenterPoint
 from .walking_types import is_walkway, is_separated_walkway, access_mode
+from .spatial_requests import complete_spatial_payload
 
 
 # Only broaden a synthetic destination's LOCAL access, not the walking graph.
@@ -153,6 +156,43 @@ class PoiRouteStore:
         record = next((item for item in metadata.get("poiRecords", []) if item["uid"] == poi_id), None)
         facility = next((item for item in payload.get("facilities", [])
                          if record and item["id"] == record.get("engineId")), None)
+        point = record.get("localPointMeters") if record else feature["properties"].get("localPointMeters")
+        return await self._route_facility(analysis_id, poi_id, payload, metadata, facility, point)
+
+    async def route_destination(self, analysis_id: str, place: dict) -> dict:
+        """Route to a server-resolved navigation place, including outside the circle.
+
+        The caller must authorize the stored navigation plan and analysis origin.
+        This separate entry point does not relax route()'s report-membership rule.
+        Only native graph coordinates are accepted: BD-09 is never relabeled WGS-84.
+        """
+        context = self.contexts.get(analysis_id)
+        if context is None:
+            raise RouteUnavailable("ROUTE_CONTEXT_EXPIRED", "该分析的路由上下文不存在或已过期，请重新计算等时圈。")
+        payload, metadata, _ = context
+        poi_id = place.get("id")
+        point = [place.get("lng"), place.get("lat")]
+        if (not isinstance(poi_id, str) or not poi_id or len(poi_id) > 255
+                or not _valid_xy(point) or not -180 <= point[0] <= 180 or not -85 < point[1] < 85
+                or place.get("coordType") != metadata.get("coordType")):
+            raise RouteUnavailable("NAVIGATION_COORDINATE_MISMATCH", "导航地点与当前路网的坐标类型不一致，请重新定位。")
+        origin_key = "originWgs84" if metadata["coordType"] == "wgs84ll" else "originBd09"
+        origin = metadata[origin_key]
+        local = list(_local_point(CenterPoint(lng=point[0], lat=point[1], coordType=place["coordType"]), origin))
+        record = next((item for item in metadata.get("poiRecords", []) if item.get("uid") == poi_id), None)
+        facility = next((item for item in payload.get("facilities", [])
+                         if record and item["id"] == record.get("engineId")), None)
+        result = await self._route_facility(analysis_id, poi_id, payload, metadata, facility, local)
+        return {**result, "destinationSource": place.get("source", "navigation_plan")}
+
+    async def _route_facility(self, analysis_id, poi_id, payload, metadata, facility, point) -> dict:
+        """Shared route-only calculation; all destination authorization precedes it."""
+        # Routes retain the full connected/outside-threshold contract. A first
+        # result may only have loaded local chunks; expand before even choosing
+        # destination entrances, so a missing nearby edge cannot cause a snap
+        # to the edge of the query window. Do not mutate the saved report context.
+        payload = await asyncio.to_thread(complete_spatial_payload, payload, dict(metadata),
+                                         reason='exact_route')
         base = {"schemaVersion": 1, "analysisId": analysis_id, "poiId": poi_id,
                 "algorithm": "dijkstra", "coordType": metadata["coordType"],
                 "networkSource": "synthetic", "accessVerified": False}
@@ -162,7 +202,6 @@ class PoiRouteStore:
         estimated_access = facility is None
         access_distance = 0
         if estimated_access:
-            point = record.get("localPointMeters") if record else feature["properties"].get("localPointMeters")
             facility, access_distance = estimate_poi_access(poi_id, point, payload["edges"])
         base["destinationAccessMode"] = "estimated_straight_line" if estimated_access else "bound_entrance"
         base["destinationAccessDistanceMeters"] = access_distance
@@ -176,12 +215,20 @@ class PoiRouteStore:
         # rasterization and category coverage, while retaining the same origin.
         request = {**payload, "facilities": [facility],
                    "routeFacilityId": facility["id"], "routeOnly": True}
-        # Keep the graph selected by the original analysis for derived routes.
+        # Keep the original analysis identity for every derived route. Legacy
+        # editor/local/full-graph contexts do not acquire a configured ID here.
         result = (await run_engine(request, graph_id=graph_id) if graph_id is not None
                   else await run_engine(request))
         route = result.get("facilityRoute")
         if not isinstance(route, dict) or route.get("facilityId") != facility["id"]:
             raise ValueError("C++ 引擎缺少匹配的 POI 路径结果，请更新引擎后重试。")
+        # Older binaries omit this field and use Dijkstra. Report the actual
+        # engine result, including disconnected routes, rather than assuming
+        # that a routeOnly request necessarily ran the newer A* implementation.
+        algorithm = route.get("algorithm", "dijkstra")
+        if algorithm not in ("dijkstra", "astar"):
+            raise ValueError("C++ 路径算法标识无效，请更新引擎后重试。")
+        base["algorithm"] = algorithm
         if route.get("connected") is not True:
             return {**base, "status": "unreachable", "geometry": None, "segments": [],
                     "message": "起点与该设施的接入路段在当前路网中不连通。"}

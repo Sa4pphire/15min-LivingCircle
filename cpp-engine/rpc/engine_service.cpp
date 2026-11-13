@@ -171,10 +171,12 @@ BusinessReply BuildBusinessReply(const std::string& payload,
 
     // Parsing and serialization observe cancellation at stage boundaries;
     // the computation body also checks during its CPU work.
-    EngineResult result = compute(input, control);
+    auto result = compute(input, control);
     control.Checkpoint();
-    result.stage_timings_ms.emplace_back("inputParse", input_parse_ms);
-    reply.json = serialize_engine_result(result);
+    std::visit([&](auto& value) {
+      value.stage_timings_ms.emplace_back("inputParse", input_parse_ms);
+    }, result);
+    reply.json = serialize_computation_result(result);
     control.Checkpoint();
   } catch (const ExecutionInterrupted&) {
     throw;
@@ -273,7 +275,7 @@ void EngineServiceImpl::BeginDrain() noexcept {
       [&](const ExecutionControl& control) {
         return BuildBusinessReply(request->request_json(), control, parse_engine_input,
             [](const EngineInput& input, const ExecutionControl& execution) {
-              return compute_reachability(input.graph, input.request, execution);
+              return compute(input, execution);
             });
       });
 }
@@ -290,9 +292,9 @@ void EngineServiceImpl::BeginDrain() noexcept {
         const GraphSnapshot& snapshot = graphs_.require(request->graph_id());
         response->set_graph_id(snapshot.id());
         return BuildBusinessReply(request->analysis_request_json(), control,
-            parse_analysis_request,
-            [&snapshot](const AnalysisRequest& input, const ExecutionControl& execution) {
-              return compute_reachability(snapshot, input, execution);
+            parse_engine_request,
+            [&snapshot](const EngineInput& input, const ExecutionControl& execution) {
+              return compute(snapshot, input, execution);
             });
       });
 }

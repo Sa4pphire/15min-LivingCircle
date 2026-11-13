@@ -51,7 +51,8 @@ def create_blank_region(location: str, name: str, center: list[float], root: Pat
         values = {'manifest.json': manifest, 'network.json': graph,
             'context.json': {'schemaVersion': 1, 'originBd09': center, 'features': []},
             'alignment.bd09.json': alignment, 'source/engine-base.json': graph,
-            'source/annotations.json': annotations, 'pois.json': poi_document(identity, graph, [])}
+            'source/annotations.json': annotations, 'pois.json': poi_document(identity, graph, [], source={
+                'provider': 'none', 'kind': 'empty-region-snapshot'})}
         for relative, value in values.items():
             (working/relative).write_text(json.dumps(value, ensure_ascii=False, allow_nan=False,
                 separators=(',',':')), encoding='utf-8')

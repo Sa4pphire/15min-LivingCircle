@@ -17,9 +17,40 @@ from app.region_package import load_region
 
 def launch_configuration():
     """Resolve the same dotenv/region configuration used by the API."""
-    region = load_region()
+    if settings.region_storage_backend == 'mysql':
+        from app.region_storage import initialize_region_storage, close_region_storage
+        try:
+            initialize_region_storage()
+            metadata = load_region().public_metadata()
+        finally:
+            close_region_storage()
+        return {'storageBackend': 'mysql', 'editorEnabled': settings.network_editor_enabled,
+                'packageVersionId': metadata['packageVersionId'], 'regionId': metadata['id'],
+                'regionRevision': metadata['revision'], 'regionFiles': [],
+                'syntheticNetworkPath': None, 'localNetworkPath': None, 'poiMapAssetPath': None}
+    # Native packages validate their catalog here; selected reads validate the
+    # actual chunks. Startup must not materialize or scan the whole road graph.
+    region = load_region(verify_chunks=False)
     metadata = region.public_metadata()
+    if region.is_chunked:
+        return {
+            "storageBackend": "file", "graphStorage": "chunks", "editorEnabled": False,
+            "packageVersionId": metadata['packageVersionId'],
+            "regionId": metadata['id'], "regionRevision": metadata['revision'],
+            "regionFiles": [str(region.root / "manifest.json"),
+                            *(str(region.file(key)) for key in region.preflight_asset_keys)],
+            "graphCatalogPath": str(region.file('graphCatalog')),
+            "graphChunkCount": len(region.graph_store.chunk_catalog),
+            "nodeCount": metadata['nodeCount'], "edgeCount": metadata['edgeCount'],
+            "boundsMeters": metadata['boundsMeters'],
+            "graphValidationScope": "catalog_and_auxiliary_assets",
+            "syntheticNetworkPath": None, "localNetworkPath": None, "poiMapAssetPath": None,
+        }
     return {
+        "storageBackend": "file",
+        "graphStorage": "single_file",
+        "editorEnabled": settings.network_editor_enabled,
+        "packageVersionId": metadata['packageVersionId'],
         "regionId": metadata["id"],
         "regionRevision": metadata["revision"],
         "regionFiles": [str(region.root / "manifest.json"),
@@ -91,9 +122,15 @@ def main():
     import httpx
     import uvicorn
 
+    if (configuration['storageBackend'] == 'mysql'
+            or configuration.get('graphStorage') == 'chunks'):
+        print(json.dumps(configuration, ensure_ascii=True))
+        return
+
     local, local_source = example_request(settings.local_experiment_network_path, local=True)
     synthetic, _ = example_request(settings.synthetic_network_path, local=False)
     print(json.dumps({
+        **configuration,
         "localRequest": local,
         "syntheticRequest": synthetic,
         "localSource": local_source,
@@ -106,5 +143,8 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"Demo preflight failed: {exc}", file=sys.stderr)
+        # SQL/driver errors must not leak credentials or statements to logs.
+        message = ('MySQL region preflight failed. Check the database and run db-init, '
+                   'db-backfill or db-import as needed.') if settings.region_storage_backend == 'mysql' else str(exc)
+        print(f"Demo preflight failed: {message}", file=sys.stderr)
         sys.exit(1)

@@ -3,13 +3,17 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import RealMapStage from "./RealMapStage.vue";
 import LifeCircleReport from "./LifeCircleReport.vue";
 import NeighborhoodFooter from "./NeighborhoodFooter.vue";
+import NavigationSearch from "./NavigationSearch.vue";
 import AgentChatPanel from "./AgentChatPanel.vue";
 import { visiblePois } from "./poiFacilities.js";
 import { normalizeCppPoiRoute, requestCppMapAnalysis, requestCppPoiRoute } from "./cppAnalysisClient.js";
 import { normalizeSampledPoiRoute, requestSampledMapAnalysis, requestSampledPoiRoute } from "./sampledAnalysisClient.js";
-import { sameAgentContext } from "./agentClient.js";
+import { requestAgentJourneyRoute, sameAgentContext, sameAgentScope } from "./agentClient.js";
+import { createLocalBd09Alignment } from "./mapAsset.js";
+import { wgsToLocal } from "./mapGeometry.js";
 import { getActiveRegion } from "./regionLoader.js";
 import { requestServiceCoverage, serviceLabels, coverageDescription } from './serviceCoverage.js';
+import { useNavigationSearch } from './useNavigationSearch.js';
 
 const region = getActiveRegion();
 const emit = defineEmits(['choose-region']);
@@ -26,7 +30,6 @@ const mapModes = [
 ];
 const mapZoomTier = ref("medium");
 const mapOverviewRequestId = ref(0);
-const livingFooterCollapsed = ref(false);
 const realCandidate = ref(null);
 const realAnalysisResult = ref(null);
 const realAnalysisState = ref("idle");
@@ -47,7 +50,28 @@ let cppPoiRouteAbort;
 let cppPoiRouteSequence = 0;
 let cppPoiFocusSequence = 0;
 let cppAnalysisAbort;
+const navigationOrigin = computed(() => mapMode.value === 'synthetic' ? cppCandidate.value : realCandidate.value);
+const {
+  query: navigationQuery, notice: navigationSearchNotice, candidates: navigationCandidates,
+  searchState: navigationSearchState, hasMore: navigationHasMore, selectedId: navigationSelectedId,
+  route: navigationRoute, destination: navigationDestination, focusRequest: navigationFocusRequest,
+  routing: navigationRouting, updateQuery: updateNavigationQuery, search: submitNavigationSearch,
+  select: selectNavigationCandidate, navigateMapPoi: navigateToMapPoi, dismiss: dismissNavigation,
+} = useNavigationSearch({ region, origin: navigationOrigin, mode: mapMode, onSelect: () => {
+  cancelAgentJourney(false);
+  clearRealPoiRoute();
+  clearCppPoiRoute();
+  showBlindZones.value = false;
+  goToPage(0);
+} });
+const showAgentChat = false;
 const agentMapError = ref('');
+const agentScope = computed(() => ({ regionId: region.id, mode: mapMode.value }));
+const agentJourneyState = ref({ phase: 'idle', message: '' });
+const agentJourneyDestination = ref(null);
+const agentResetVersion = ref(0);
+let agentJourneyAbort, agentJourneyCached, agentJourneyScope;
+let agentJourneyGeneration = 0, agentJourneyOwned = false;
 const agentContext = computed(() => {
   const result = mapMode.value === 'real' ? realAnalysisResult.value : cppAnalysisResult.value;
   const state = mapMode.value === 'real' ? realAnalysisState.value : cppAnalysisState.value;
@@ -101,19 +125,27 @@ watch([coverageKey, showBlindZones], () => {
 });
 watch([coverageCategory, coverageEstimate], () => { coverageSelection.value = null; });
 onUnmounted(() => coverageAbort?.abort());
-const agentResetKey = computed(() => {
+const agentMapBinding = computed(() => {
   const candidate = mapMode.value === 'real' ? realCandidate.value : cppCandidate.value;
   const result = mapMode.value === 'real' ? realAnalysisResult.value : cppAnalysisResult.value;
   const state = mapMode.value === 'real' ? realAnalysisState.value : cppAnalysisState.value;
   return JSON.stringify([region.id, mapMode.value, candidate?.lng, candidate?.lat, candidate?.coordType,
     candidate?.local?.x, candidate?.local?.y, state, result?.analysisId, result?.resultRevision]);
 });
-const livingLetters = Array.from("LIVING CIRCLE");
+const agentResetKey = computed(() => JSON.stringify([region.id, mapMode.value, agentResetVersion.value]));
+watch(agentMapBinding, () => {
+  // The assistant's own selection and analysis belong to the same dialogue.
+  // User changes still invalidate it immediately, including direct mode changes.
+  if (agentJourneyOwned && sameAgentScope(agentJourneyScope, agentScope.value)) return;
+  cancelAgentJourney(false);
+  agentResetVersion.value += 1;
+}, { flush: 'sync' });
 let pageWheelDistance = 0;
 let pageTurnTimer;
 let pageTurning = false;
 
 function chooseRealPoint(point) {
+  cancelAgentJourney(false);
   clearRealPoiRoute();
   realPoiFocusRequest.value = null;
   realAnalysisAbort?.abort();
@@ -124,6 +156,7 @@ function chooseRealPoint(point) {
 }
 
 async function runRealAnalysis() {
+  cancelAgentJourney(false);
   if (!realCandidate.value?.local || realAnalysisState.value === "running") return;
   clearRealPoiRoute();
   realAnalysisAbort?.abort();
@@ -135,7 +168,7 @@ async function runRealAnalysis() {
   try {
     const result = await requestSampledMapAnalysis(
       realCandidate.value,
-      { signal: controller.signal, regionId: region.id },
+      { signal: controller.signal, regionId: region.id, packageVersionId: region.packageVersionId },
     );
     if (controller.signal.aborted) return;
     realAnalysisResult.value = result;
@@ -188,16 +221,50 @@ async function selectRealPoi(poi) {
 }
 
 function selectMapPoi(poi) {
+  // Opening a map card must not start a route. Cancel work for another target
+  // so a late reply cannot move the map away from the card just selected.
+  if (poi?.id === navigationDestination.value?.id || poi?.id === agentJourneyDestination.value?.id) return;
+  const reportRoute = mapMode.value === 'real' ? realPoiRoute.value : cppPoiRoute.value;
+  if (poi?.id === reportRoute?.poiId) return;
+  cancelAgentJourney(false);
+  // Clearing navigation must not reveal a previous report's focus request.
+  realPoiFocusRequest.value = null;
+  cppPoiFocusRequest.value = null;
+  dismissNavigation();
+  clearRealPoiRoute();
+  clearCppPoiRoute();
+}
+
+function navigateMapPoi(poi) {
+  if (poi?.id === agentJourneyDestination.value?.id && agentJourneyCached) {
+    showAgentJourneyRoute(agentJourneyCached);
+    return;
+  }
+  void navigateToMapPoi(poi);
+}
+
+function retryMapPoiRoute(poi) {
+  if (poi?.id === navigationDestination.value?.id) {
+    void navigateToMapPoi(poi);
+    return;
+  }
+  dismissNavigation();
+  if (poi?.id === agentJourneyDestination.value?.id && agentJourneyCached) {
+    showAgentJourneyRoute(agentJourneyCached);
+    return;
+  }
   if (mapMode.value === 'real') void selectRealPoi(poi);
   else void selectCppPoi(poi);
 }
 
 function dismissMapPoi() {
+  dismissNavigation();
   if (mapMode.value === 'real') clearRealPoiRoute();
   else clearCppPoiRoute();
 }
 
 function chooseCppPoint(point) {
+  cancelAgentJourney(false);
   if (cppAnalysisState.value === "running") return;
   clearCppPoiRoute();
   cppPoiFocusRequest.value = null;
@@ -210,6 +277,7 @@ function chooseCppPoint(point) {
 }
 
 async function runCppAnalysis(refreshPois = false) {
+  cancelAgentJourney(false);
   if (!cppCandidate.value?.local || cppAnalysisState.value === "running") return;
   clearCppPoiRoute();
   cppPoiFocusRequest.value = null;
@@ -245,6 +313,8 @@ function showCppPoiOnMap(poi) {
   // Resolve by ID from the current report, not a stale list item or its name.
   const target = visiblePois(cppAnalysisResult.value).find(entry => entry.id === poi?.id);
   if (!target) return;
+  cancelAgentJourney(false);
+  dismissNavigation();
   switchMapMode("synthetic");
   cppPoiFocusRequest.value = { id: target.id, sequence: ++cppPoiFocusSequence };
   goToPage(0);
@@ -255,6 +325,8 @@ function showReportPoiOnMap(poi) {
   if (mapMode.value === 'synthetic') { showCppPoiOnMap(poi); return; }
   const target = visiblePois(realAnalysisResult.value).find(entry => entry.id === poi?.id);
   if (!target) return;
+  cancelAgentJourney(false);
+  dismissNavigation();
   realPoiFocusRequest.value = { id: target.id, sequence: ++realPoiFocusSequence };
   goToPage(0);
   void selectRealPoi(target);
@@ -277,11 +349,15 @@ function showAgentRoute({ context, action }) {
     const expected = { analysisId: context.analysisId, poiId: target.id };
     if (context.mode === 'real') {
       const route = normalizeSampledPoiRoute(action.route, expected);
+      cancelAgentJourney(false);
+      dismissNavigation();
       clearRealPoiRoute();
       realPoiFocusRequest.value = { id: target.id, sequence: ++realPoiFocusSequence };
       realPoiRoute.value = { ...route, sequence: realPoiRouteSequence };
     } else {
       const route = normalizeCppPoiRoute(action.route, expected);
+      cancelAgentJourney(false);
+      dismissNavigation();
       clearCppPoiRoute();
       cppPoiFocusRequest.value = { id: target.id, sequence: ++cppPoiFocusSequence };
       cppPoiRoute.value = { ...route, sequence: cppPoiRouteSequence };
@@ -290,6 +366,163 @@ function showAgentRoute({ context, action }) {
     goToPage(0);
   } catch {
     agentMapError.value = '路线数据无法用于当前地图，请重新计算生活圈后再试。';
+  }
+}
+
+function journeyLocalPoint(place) {
+  let point;
+  if (place.coordType === 'bd09ll' && region.alignment) {
+    point = createLocalBd09Alignment(region.alignment).toLocal([place.lng, place.lat]);
+  } else if (place.coordType === region.geographicCoordType) {
+    point = wgsToLocal([place.lng, place.lat], region.geographicOrigin);
+  }
+  if (!Array.isArray(point) || point.length !== 2 || !point.every(Number.isFinite)) {
+    throw new Error('该地点缺少当前地图可用的坐标校准，请切换到支持的区域后重试。');
+  }
+  return point;
+}
+
+function journeyDestination(place) {
+  return { id: place.id, name: place.name, address: place.address, navigation: true,
+    category: 'navigation_destination', point: journeyLocalPoint(place),
+    bd09: place.coordType === 'bd09ll' ? [place.lng, place.lat] : null };
+}
+
+function cancelAgentJourney(resetDialogue = true) {
+  const owned = agentJourneyOwned;
+  agentJourneyGeneration += 1;
+  agentJourneyAbort?.abort();
+  agentJourneyAbort = null;
+  if (owned) {
+    // Cancelling polling does not revoke a job already admitted by the server.
+    const real = agentJourneyScope?.mode === 'real';
+    const state = real ? realAnalysisState : cppAnalysisState;
+    const result = real ? realAnalysisResult : cppAnalysisResult;
+    if (['running', 'enriching'].includes(state.value)) {
+      result.value = null;
+      state.value = 'idle';
+    }
+  }
+  agentJourneyOwned = false;
+  agentJourneyScope = null;
+  agentJourneyCached = null;
+  agentJourneyDestination.value = null;
+  agentJourneyState.value = { phase: 'idle', message: '' };
+  if (owned && resetDialogue !== false) agentResetVersion.value += 1;
+}
+
+function showAgentJourneyRoute({ context, action }) {
+  if (!sameAgentContext(context, agentContext.value) || action?.type !== 'show_journey_route'
+      || !sameAgentContext(action.context, context)) {
+    agentMapError.value = '地图分析已变化，请重新规划这段路线。';
+    return;
+  }
+  try {
+    const destination = journeyDestination(action.destination);
+    const expected = { analysisId: context.analysisId, poiId: destination.id };
+    const route = context.mode === 'real' ? normalizeSampledPoiRoute(action.route, expected)
+      : normalizeCppPoiRoute(action.route, expected);
+    dismissNavigation();
+    agentJourneyDestination.value = destination;
+    agentJourneyCached = { context, action };
+    if (context.mode === 'real') {
+      clearRealPoiRoute();
+      realPoiFocusRequest.value = { id: destination.id, sequence: ++realPoiFocusSequence };
+      realPoiRoute.value = { ...route, sequence: realPoiRouteSequence };
+    } else {
+      clearCppPoiRoute();
+      cppPoiFocusRequest.value = { id: destination.id, sequence: ++cppPoiFocusSequence };
+      cppPoiRoute.value = { ...route, sequence: cppPoiRouteSequence };
+    }
+    agentMapError.value = '';
+    showBlindZones.value = false;
+    goToPage(0);
+  } catch (error) {
+    agentMapError.value = error.message || '这条路线无法用于当前地图，请重新规划。';
+  }
+}
+
+async function startAgentJourney({ action, conversationId }) {
+  if (action?.type !== 'start_journey' || !sameAgentScope(action.scope, agentScope.value)) {
+    agentMapError.value = '地图区域或模式已变化，请重新询问起终点。';
+    return;
+  }
+  dismissNavigation();
+  cancelAgentJourney(false);
+  const sequence = ++agentJourneyGeneration;
+  const controller = new AbortController();
+  const scope = { ...action.scope };
+  agentJourneyAbort = controller;
+  agentJourneyScope = scope;
+  agentJourneyOwned = true;
+  const current = () => sequence === agentJourneyGeneration && !controller.signal.aborted
+    && sameAgentScope(scope, agentScope.value);
+  agentMapError.value = '';
+  agentJourneyState.value = { phase: 'analyzing', planId: action.planId,
+    message: `已定位${action.origin.name}，正在计算生活圈；完成后查询到${action.destination.name}的路线。` };
+  try {
+    const local = journeyLocalPoint(action.origin);
+    const candidate = { lng: action.origin.lng, lat: action.origin.lat, coordType: action.origin.coordType,
+      local: { x: local[0], y: local[1] } };
+    agentJourneyDestination.value = journeyDestination(action.destination);
+    clearRealPoiRoute();
+    clearCppPoiRoute();
+    goToPage(0);
+    showBlindZones.value = false;
+    let result;
+    if (scope.mode === 'real') {
+      realAnalysisAbort?.abort();
+      realCandidate.value = candidate;
+      realAnalysisResult.value = null;
+      realAnalysisError.value = '';
+      realAnalysisState.value = 'running';
+      realAnalysisAbort = controller;
+      result = await requestSampledMapAnalysis(candidate, { signal: controller.signal, regionId: region.id,
+        packageVersionId: region.packageVersionId });
+      if (!current()) return;
+      realAnalysisResult.value = result;
+      realAnalysisState.value = 'complete';
+    } else {
+      cppAnalysisAbort?.abort();
+      cppCandidate.value = candidate;
+      cppAnalysisResult.value = null;
+      cppAnalysisError.value = '';
+      cppAnalysisState.value = 'running';
+      cppAnalysisAbort = controller;
+      result = await requestCppMapAnalysis({ origin: candidate.local, includePois: true }, {
+        signal: controller.signal,
+        onResult: (partial, { complete }) => {
+          if (!current()) return;
+          cppAnalysisResult.value = partial;
+          cppAnalysisState.value = complete ? 'complete' : 'enriching';
+        },
+      });
+      if (!current()) return;
+      cppAnalysisResult.value = result;
+      cppAnalysisState.value = 'complete';
+    }
+    const context = { ...scope, analysisId: result.analysisId, resultRevision: result.resultRevision };
+    agentJourneyState.value = { phase: 'routing', planId: action.planId, message: '生活圈已完成，正在查询起点到终点的步行路线…' };
+    const response = await requestAgentJourneyRoute({ conversationId, planId: action.planId, context }, { signal: controller.signal });
+    if (!current() || !sameAgentContext(context, agentContext.value)) return;
+    showAgentJourneyRoute({ context, action: response.mapAction });
+    if (agentMapError.value) throw new Error(agentMapError.value);
+    agentJourneyState.value = { phase: 'complete', planId: action.planId, message: response.reply, action: response.mapAction };
+  } catch (error) {
+    if (!current()) return;
+    const state = scope.mode === 'real' ? realAnalysisState : cppAnalysisState;
+    const analysisError = scope.mode === 'real' ? realAnalysisError : cppAnalysisError;
+    if (['running', 'enriching'].includes(state.value)) {
+      state.value = 'error';
+      analysisError.value = error.message || '自动分析未完成，请重新规划。';
+    }
+    agentJourneyState.value = { phase: 'error', planId: action.planId,
+      message: error.message || '这次规划没有完成，请检查地点后重新询问。' };
+  } finally {
+    if (sequence === agentJourneyGeneration) {
+      agentJourneyOwned = false;
+      agentJourneyAbort = null;
+    }
   }
 }
 
@@ -345,16 +578,13 @@ function switchMapMode(mode) {
   if (!["real", "synthetic"].includes(mode)) return;
   showBlindZones.value = false;
   if (mapMode.value === mode) return;
+  cancelAgentJourney(false);
   if (mapZoomTier.value === "result") mapZoomTier.value = "medium";
   mapMode.value = mode;
 }
 
 function toggleBlindZones() {
   showBlindZones.value = !showBlindZones.value;
-}
-
-function toggleLivingFooter() {
-  livingFooterCollapsed.value = !livingFooterCollapsed.value;
 }
 
 function goToPage(index) {
@@ -413,6 +643,7 @@ function handlePageKeydown(event) {
 }
 
 onUnmounted(() => {
+  cancelAgentJourney(false);
   clearRealPoiRoute();
   clearCppPoiRoute();
   clearCppPoiRoute();
@@ -476,10 +707,12 @@ onUnmounted(() => {
                 :show-blind-zones="showBlindZones"
                 :service-coverage="serviceCoverage" :coverage-category="coverageCategory" :coverage-estimate="coverageEstimate"
                 @coverage-select="coverageSelection = $event"
-                :poi-focus-request="mapMode === 'synthetic' ? cppPoiFocusRequest : realPoiFocusRequest"
-                :poi-route="mapMode === 'synthetic' ? cppPoiRoute : realPoiRoute"
+                :poi-focus-request="navigationFocusRequest || (mapMode === 'synthetic' ? cppPoiFocusRequest : realPoiFocusRequest)"
+                :poi-route="navigationRoute || (mapMode === 'synthetic' ? cppPoiRoute : realPoiRoute)"
+                :navigation-destination="navigationDestination || agentJourneyDestination"
                 :selection-disabled="mapMode === 'synthetic' && cppAnalysisState === 'running'"
-                @poi-select="selectMapPoi" @poi-dismiss="dismissMapPoi"
+                @poi-select="selectMapPoi" @poi-navigate="navigateMapPoi"
+                @poi-route-retry="retryMapPoiRoute" @poi-dismiss="dismissMapPoi"
                 @select="mapMode === 'synthetic' ? chooseCppPoint($event) : chooseRealPoint($event)" />
             </Transition>
             <!-- Replay a light reveal without remounting the shared base map. -->
@@ -504,16 +737,28 @@ onUnmounted(() => {
               <small>按直线距离估算，非步行距离。连续覆盖面不代表 10 米定位精度。</small>
               <p v-if="coverageSelection">{{ coverageDescription(coverageSelection) }}</p>
             </aside>
-            <div class="map-layer-controls"
+            <div class="map-mode-controls"
               @pointerdown.stop @click.stop @dblclick.stop>
               <div class="map-mode-switch" role="group" aria-label="地图展示模式"
                 :style="{ '--mode-index': mapModes.findIndex(mode => mode.id === mapMode), '--mode-count': mapModes.length }">
                 <span class="map-mode-indicator" aria-hidden="true"></span>
-                <button v-for="mode in mapModes" :key="mode.id" type="button" :title="mode.description"
+                <button v-for="mode in mapModes" :key="mode.id" type="button" :title="`${mode.label}：${mode.description}`" :aria-label="mode.label"
                   :aria-pressed="mapMode === mode.id" :class="{ active: mapMode === mode.id }"
-                  @click="switchMapMode(mode.id)">{{ mode.label }}</button>
+                  @click="switchMapMode(mode.id)">
+                  <svg class="map-control-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                    stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <template v-if="mode.id === 'real'">
+                      <circle cx="12" cy="12" r="9" /><ellipse cx="12" cy="12" rx="4" ry="9" /><path d="M3 12h18" />
+                    </template>
+                    <template v-else>
+                      <path d="m3 8 9-5 9 5-9 5-9-5Zm0 4 9 5 9-5M3 16l9 5 9-5" />
+                    </template>
+                  </svg>
+                </button>
               </div>
-              <button type="button" class="map-round-control map-blind-toggle" role="switch" aria-label="盲区显示"
+            </div>
+            <div class="map-visibility-controls" @pointerdown.stop @click.stop @dblclick.stop>
+              <button type="button" class="map-round-control map-blind-toggle" role="switch" aria-label="盲区显示" title="盲区显示"
                 :aria-checked="showBlindZones" :class="{ 'is-on': showBlindZones }"
                 @click="toggleBlindZones">
                 <svg class="map-control-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -521,54 +766,32 @@ onUnmounted(() => {
                   <path d="M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6Z" />
                   <circle cx="12" cy="12" r="2.6" />
                 </svg>
-                <span class="map-control-tooltip map-blind-tooltip" aria-hidden="true">盲区显示</span>
               </button>
             </div>
-            <button type="button" class="map-round-control living-footer-toggle" aria-label="LIVING CIRCLE 装饰"
-              :aria-expanded="!livingFooterCollapsed" :aria-pressed="!livingFooterCollapsed"
-              :class="{ 'is-on': !livingFooterCollapsed }" aria-controls="living-wordmark-panel"
-              @pointerdown.stop @dblclick.stop @click.stop="toggleLivingFooter">
-              <svg class="map-control-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M5 7V5h14v2M12 5v14M8.5 19h7" />
-              </svg>
-              <span class="map-control-tooltip" aria-hidden="true">{{ livingFooterCollapsed ? '显示装饰' : '隐藏装饰' }}</span>
-            </button>
             <div class="map-compass" aria-hidden="true"><span>北</span><i></i></div>
+            <div v-if="mapMode === 'real' && realAnalysisResult" class="real-route-legend" aria-label="在线计算路线图例">
+              <span><i class="legend-sampled-route"></i>步行参考路线 {{ realAnalysisResult.summary.samplingRouteCount }}</span>
+              <span v-if="realPoiRoute?.status === 'ready'"><i class="legend-poi-route"></i>选中设施的百度步行路线</span>
+              <span v-else><i class="legend-poi-route"></i>地点参考路线 {{ realAnalysisResult.summary.poiRouteCount }}<small v-if="realAnalysisResult.summary.poiRouteCount === 0">（暂时没有 15 分钟内的参考路线）</small></span>
+            </div>
+            <div class="navigation-search-dock" aria-label="目的地搜索"
+              @pointerdown.stop @click.stop @dblclick.stop @wheel.stop @keydown.stop>
+              <NavigationSearch :model-value="navigationQuery" :notice="navigationSearchNotice"
+                :candidates="navigationCandidates" :search-state="navigationSearchState" :has-more="navigationHasMore"
+                :selected-id="navigationSelectedId" :routing="navigationRouting"
+                @update:model-value="updateNavigationQuery" @search="submitNavigationSearch" @select="selectNavigationCandidate" />
+            </div>
           </div>
 
           <div class="map-bottomline real-mode">
             <span v-if="mapMode === 'real'"><span class="line-signal"></span>{{ realAnalysisState === 'error' ? realAnalysisError : realAnalysisState === 'running' ? '正在计算步行范围，请稍候' : realAnalysisResult ? '步行范围和参考路线已显示' : realCandidate ? '已选起点 · 点击右上角计算步行范围' : '点击地图，选个出发点' }}</span>
-            <span v-else-if="mapMode === 'synthetic'" role="status"><span class="line-signal"></span>{{ cppAnalysisState === 'error' ? cppAnalysisError : cppAnalysisState === 'running' ? '正在计算步行范围' : cppAnalysisState === 'enriching' ? '范围已显示 · 正在补充地点' : cppAnalysisResult ? '范围已显示 · 点击地点查看路线' : cppCandidate ? '已选起点 · 点击右上角计算步行范围' : '合成模拟 · 点击地图选个起点' }}</span>
+            <span v-else-if="mapMode === 'synthetic'" role="status"><span class="line-signal"></span>{{ cppAnalysisState === 'error' ? cppAnalysisError : cppAnalysisState === 'running' ? '正在计算步行范围' : cppAnalysisState === 'enriching' ? '范围已显示 · 正在补充地点' : cppAnalysisResult ? '范围已显示 · 选中地点后点击导航' : cppCandidate ? '已选起点 · 可选择地点导航或计算步行范围' : '合成模拟 · 点击地图选个起点' }}</span>
             <span><span class="line-signal"></span>{{ showBlindZones ? coverageStatus : '点击眼睛图标，查看三类服务覆盖' }}</span>
             <span><a v-if="region.source?.provider === 'OpenStreetMap contributors'" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">区域轮廓与路网 © OpenStreetMap contributors · ODbL</a><template v-else>区域轮廓与路网：{{ region.source?.provider || '当前区域包' }}</template></span>
-          </div>
-          <div v-if="mapMode === 'real' && realAnalysisResult" class="real-route-legend" aria-label="在线计算路线图例">
-            <span><i class="legend-sampled-route"></i>步行参考路线 {{ realAnalysisResult.summary.samplingRouteCount }}</span>
-            <span v-if="realPoiRoute?.status === 'ready'"><i class="legend-poi-route"></i>选中设施的百度步行路线</span>
-            <span v-else><i class="legend-poi-route"></i>地点参考路线 {{ realAnalysisResult.summary.poiRouteCount }}<small v-if="realAnalysisResult.summary.poiRouteCount === 0">（暂时没有 15 分钟内的参考路线）</small></span>
           </div>
         </div>
       </section>
     </main>
-    <footer class="living-footer" :class="{ collapsed: livingFooterCollapsed }" aria-label="LIVING CIRCLE">
-      <div class="living-meta" aria-hidden="true">
-        <span>{{ region.name }} / {{ mapMode === 'real' ? '在线计算' : '合成模拟' }}</span>
-        <span>向下滚动 · 查看生活圈结果 ↓</span>
-      </div>
-      <div id="living-wordmark-panel" class="living-wordmark" aria-hidden="true">
-        <div class="living-wordmark-line">
-          <span v-for="(letter, index) in livingLetters" :key="index" class="living-character" :class="{ 'is-space': letter === ' ' }" :style="{ '--letter-index': index }">
-            {{ letter === ' ' ? '\u00a0' : letter }}
-            <template v-if="letter !== ' '">
-              <span class="living-slice living-slice-top">{{ letter }}</span>
-              <span class="living-slice living-slice-middle">{{ letter }}</span>
-              <span class="living-slice living-slice-bottom">{{ letter }}</span>
-            </template>
-          </span>
-        </div>
-      </div>
-    </footer>
     </section>
 
     <section ref="detailPage" class="book-page detail-page public-report-page" aria-label="生活圈结果">
@@ -588,6 +811,8 @@ onUnmounted(() => {
       <button type="button" :aria-current="activePage === 1 ? 'page' : undefined" aria-label="生活圈结果" @click="goToPage(1)"><span></span></button>
     </nav>
   </div>
-  <AgentChatPanel :context="agentContext" :reset-key="agentResetKey" :region-name="region.name"
-    :route-error="agentMapError" @show-route="showAgentRoute" @reset="agentMapError = ''" />
+  <AgentChatPanel v-if="showAgentChat" :context="agentContext" :scope="agentScope" :journey-state="agentJourneyState"
+    :reset-key="agentResetKey" :region-name="region.name" :route-error="agentMapError"
+    @show-route="showAgentRoute" @start-journey="startAgentJourney" @cancel-journey="cancelAgentJourney"
+    @show-journey-route="showAgentJourneyRoute" @reset="agentMapError = ''" />
 </template>

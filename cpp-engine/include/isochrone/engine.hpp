@@ -6,6 +6,8 @@
 #include "isochrone/execution_control.hpp"
 #include "isochrone/road_graph.hpp"
 #include "isochrone/types.hpp"
+#include "isochrone/route.hpp"
+#include <variant>
 
 namespace isochrone {
 
@@ -17,7 +19,20 @@ struct EngineInput {
   int schema_version{2};
   RoadGraph graph;
   AnalysisRequest request;
+  std::optional<RouteRequest> route_request;
 };
+
+using ComputationResult = std::variant<EngineResult, RouteResult>;
+
+[[nodiscard]] RouteResult compute_route(const RoadGraph&, const RouteRequest&,
+                                      const ExecutionControl& = ExecutionControl{});
+[[nodiscard]] RouteResult compute_route(const GraphSnapshot&, const RouteRequest&,
+                                      const ExecutionControl& = ExecutionControl{});
+// Explicit dispatch shared by CLI and both RPC input shapes.
+[[nodiscard]] ComputationResult compute(const EngineInput&,
+                                       const ExecutionControl& = ExecutionControl{});
+[[nodiscard]] ComputationResult compute(const GraphSnapshot&, const EngineInput&,
+                                       const ExecutionControl& = ExecutionControl{});
 
 // Compatibility entry point: validate the schema and the graph/request pair.
 void validate_graph(const EngineInput& input);

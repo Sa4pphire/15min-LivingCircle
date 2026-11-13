@@ -8,13 +8,16 @@
 #include <string_view>
 #include <system_error>
 
+#include "isochrone/input_limits.hpp"
+
 namespace isochrone::rpc {
 
 inline constexpr int kDefaultPort = 50051;
 inline constexpr int kDefaultComputeCapacity = 2;
 inline constexpr int kMaxReceiveMessageBytes = 20 * 1024 * 1024;
 inline constexpr int kMaxSendMessageBytes = 64 * 1024 * 1024;
-inline constexpr std::size_t kMaxJsonInputBytes = 20'000'000;
+// Transport limits above include Protobuf framing and intentionally use MiB.
+inline constexpr std::size_t kMaxJsonInputBytes = input_limits::kMaxJsonBytes;
 inline constexpr int kComputeDeadlineSeconds = 25;
 inline constexpr int kHealthDeadlineSeconds = 3;
 inline constexpr int kShutdownGraceSeconds = 5;

@@ -2,46 +2,88 @@
 
 <img width="1393" height="220" alt="Vision China Terminal 项目横幅" src="https://github.com/user-attachments/assets/b22a5c45-8fc3-4965-83aa-dd90fc563a1d" />
 
-Vision China Terminal（中国观察终端）是一个面向社区步行可达性分析的 Web 项目。选择区域和起点后，可以查看 15 分钟步行范围、周边生活设施、参考路线和服务覆盖提示。项目内置上海新江湾城区域包，支持制作自己的区域数据，并通过 MySQL 管理完整区域包的发布版本。
+**面向社区的 15 分钟步行可达性分析平台。** 选择区域和起点，查看步行范围、生活设施、参考路线与服务覆盖提示；通过独立编辑器制作路网，并将区域数据打包、迁移或发布。
 
-项目由生活圈展示页、独立路网编辑器、Python 业务 API 和 C++ 计算引擎组成。主站用于分析与展示，编辑器用于制作路网，前后端可以分别构建和部署。
+项目采用 **Vue 3 + FastAPI + C++20**，包含生活圈展示页、路网编辑器、异步分析服务和 C++ 图计算引擎。内置上海新江湾城演示区域包，支持本地文件运行、可选 MySQL 区域版本存储，以及 Linux 常驻 gRPC 与固定路网复用。
 
-## 计算模式
+## 项目能力
 
-| 模式 | 数据与计算方式 | 使用条件 |
+| 模块 | 当前功能 |
+| --- | --- |
+| 生活圈分析 | 地图选点、15 分钟步行范围、设施分类、按需路线查询与覆盖提示 |
+| 独立搜索导航 | 百度 V3 显式搜索、候选选择、区域版本与坐标校准、入口匹配及独立 A* 路线；不要求先生成生活圈 |
+| C++ 图计算 | Dijkstra 生活圈分析、A* 点到点路线、非节点起点投影、临时拆边、多入口选优、路线回溯与展示几何生成 |
+| 步行路网建模 | 分侧通道、共享步行道路、同侧转弯、显式过街与等待成本 |
+| 服务与资源管理 | 异步任务、分层准入、排队与计算预算、超时取消、关联日志与分阶段计时 |
+| Linux RPC | 常驻 gRPC 服务、启动预加载、只读基础图跨请求复用、轻请求与图版本校验 |
+| 路网编辑器 | 绘制与属性编辑、连通检查、局部精化、已有道路源图的路口生成、子区域打包 |
+| 区域数据 | v1 制作包、v2 原生分块发布包、按范围组图、可选 MySQL 内容版本与显式发布 |
+
+### 两种分析模式
+
+| 模式 | 计算来源 | 使用条件 |
 | --- | --- | --- |
-| 在线计算 | 使用百度步行路线采样、插值与等时圈提取，查询地点和参考路线 | 需要网络、地图 AK 和可用 API 配额 |
-| C++ 路网模式（合成模拟） | 在区域包的步行图上计算可达范围与设施覆盖，使用显式节点、路段、过街和等待参数 | 范围计算使用本地模型；在线底图和在线地点刷新另需网络 |
+| 在线计算 | 百度步行路线采样，Python 插值并提取近似等时圈 | 需要网络、服务端地图 AK 和可用配额 |
+| C++ 路网模式（合成模拟） | 基于区域包中的节点、路段、转弯与过街关系计算 | 范围计算可使用本地模型；在线底图、地点刷新等另需网络 |
 
-路网模型和设施清单的完整性会影响结果。未经核实的入口、通行关系和设施数据不能直接作为真实生活服务缺失的证明。算法说明见 [在线计算](backend/README.md) 和 [C++ 路网计算](cpp-engine/README.md)。
+区域路网包含地理道路来源和人工编辑，仍属于未经完整实地核实的模型。设施候选不等于已核实入口，展示面也不等于地块通行证明。两种模式的覆盖估算口径不同，不应直接比较盲区面积；算法细节见[在线计算](backend/README.md)和[C++ 路网计算](cpp-engine/README.md)。
 
-## 架构与目录
+搜索框的独立导航始终使用当前区域的 C++ 路网，和上表的生活圈分析模式分别管理。百度只提供地点资料；搜索到全市地点不代表当前区域图已覆盖它。新增协议需要重新构建 C++ 引擎并重启相应服务，旧二进制不会自动获得 A* 导航能力。配置、接口与授权边界见[百度搜索与独立导航](docs/baidu-navigation.md)。
+
+## 系统架构
 
 ```mermaid
 flowchart LR
     Main[生活圈展示页] -->|HTTP /api| API[FastAPI 业务服务]
     Editor[独立路网编辑器] -->|HTTP /api| API
-    API -->|计算请求| Engine[C++ 引擎]
-    API -->|文件模式制作与读取| Files[本地区域包]
-    API -->|发布或启动时加载版本| DB[(MySQL 可选)]
+    API --> Queue[准入与任务调度]
+    Queue --> Runtime[统一引擎调用层]
+    Runtime -->|默认：完整输入| CLI[C++ 子进程]
+    Runtime -->|可选：gRPC| RPC[Linux 常驻 C++ 服务]
+    RPC --> Store[FixedGraphStore 只读图快照]
+    API -->|文件模式读取与编辑| Files[本地区域包]
+    API -->|可选版本存储| DB[(MySQL)]
 ```
 
-浏览器只访问 HTTP API，数据库凭据保留在后端。默认引擎通过子进程调用；源码还提供可选 gRPC 传输，当前 Docker 后端仍使用 C++ CLI，没有拆成独立 RPC 容器。
+默认 Windows 启动器和 Docker 后端使用子进程。Linux RPC 需要单独构建和启动，不能只修改传输变量就让默认镜像自动具备 RPC 服务。
 
-| 目录／文件 | 用途 |
-| --- | --- |
-| `frontend/` | Vue 主站与独立编辑器，分别构建 |
-| `backend/app/` | API、区域包、发布仓储及计算编排 |
-| `backend/sql/` | MySQL 首版建表 SQL |
-| `cpp-engine/` | C++20 路网计算与可选 RPC 服务 |
-| `data/regions/` | 本地完整区域包及编辑源文件 |
-| `deploy/` | 独立前端、后端、MySQL 的 Compose 配置 |
-| `contracts/` | Python 与 C++ 的数据契约 |
-| `start-demo.bat` | Windows 本地启停入口 |
+固定图模式下，Python 与 C++ 从同一图产物加载各自需要的上下文，并核对图 ID。匹配区域的请求调用 `ComputeOnGraph`，不再逐请求发送和解析完整节点、边；起点接入、临时拆边、寻路和展示几何仍按请求计算。旧 `Compute` 与新方法共用计算 Gate，以 RAII 管理许可的持有和归还。
+
+图更新采用**重新导出并重启两端**的方式，不做运行中热切换。固定图服务实例关闭编辑能力，路网制作使用独立的文件模式编辑实例。
+
+## 性能实测
+
+2026-11-05，在同一 WSL2/Linux、Release 构建下，对 **6,668 节点 / 7,463 边**的演示路网执行 HTTP 全链路压测：主起点、4 并发、关闭 POI，客户端每 50 ms 轮询完整结果。
+
+| 实现 | 正式成功 / 尝试 | 成功业务 QPS | 成功完成 P99 |
+| --- | ---: | ---: | ---: |
+| 升级前：逐请求 C++ 子进程 | 400 / 400 | 4.72 | 1322 ms |
+| 升级后：常驻 RPC + 固定图复用 | 800 / 800 | 12.50 | 410 ms |
+
+QPS 按成功任务数除以包含收尾的总测量时间计算；P99 从提交前计时，直到客户端取得完整成功结果，包含准备、排队、计算、报告生成和轮询开销。上述差异对应常驻服务与固定图复用的组合改造，不是单独更换通信协议的收益。
+
+固定图另有一轮预热失败，未进入正式测量；本轮还记录了报告生成异常和一次预检进程崩溃，根因未明。因此这些是有条件的短窗实测，不能表述为零故障或长期稳定容量。100 请求突发中，8 次受理并完成，92 次返回 `503/ANALYSIS_BUSY`。完整环境、原始记录位置、阶段耗时及异常边界见[Linux 压测报告](docs/analysis-load-test-report-2026-11-05.md)。
+
+## 仓库结构
+
+```text
+frontend/           Vue 主站与独立编辑器
+backend/app/        HTTP API、任务调度、引擎适配、区域与设施服务
+backend/scripts/    固定图导出、RPC 绑定生成、区域数据工具
+backend/sql/        MySQL 区域版本表结构
+cpp-engine/        C++20 计算核心、CLI、gRPC 服务与图快照
+data/regions/      区域包及编辑源文件
+contracts/         Python 与 C++ 的输入输出契约
+deploy/            前端、后端与 MySQL 独立部署配置
+docs/              设计说明、操作手册与实测报告
+start-demo.bat     Windows 本地启停入口
+```
+
+<a id="部署与运行"></a>
 
 ## Windows 快速开始
 
-以下命令在仓库根目录的 PowerShell 中执行。准备 Python 3.12+、Node.js 22.12+ 的 22.x 版本，以及支持 C++20 的编译器；使用 CMake 时需 3.20+ 和匹配的工具链。首次安装依赖需要联网。
+以下命令在仓库根目录的 PowerShell 中执行。准备 **Python 3.12+、Node.js 22.12+ 的 22.x 版本、支持 C++20 的编译器**；使用 CMake 时需 3.20+ 和匹配的工具链。首次安装依赖需要联网。
 
 ### 1. 安装依赖
 
@@ -51,9 +93,9 @@ python -m venv .venv
 npm.cmd --prefix frontend ci
 ```
 
-### 2. 创建配置
+### 2. 准备本地配置
 
-已有配置文件时保留原内容，不重复覆盖：
+仅在文件不存在时复制样例，保留已有配置：
 
 ```powershell
 if (-not (Test-Path -LiteralPath .env)) {
@@ -66,14 +108,14 @@ if (-not (Test-Path -LiteralPath frontend/.env.local)) {
 
 | 文件 | 配置 | 用途 |
 | --- | --- | --- |
-| 根 `.env` | `BAIDU_SERVER_AK` | 服务端在线路线与地点查询 |
+| 根 `.env` | `REGION_ID=shanghai-new-jiangwan` | 默认区域 |
+| 根 `.env` | `REGION_STORAGE_BACKEND=file` | 本地文件读取与编辑 |
+| 根 `.env` | `BAIDU_SERVER_AK` | 服务端在线步行路线与地点查询 |
 | `frontend/.env.local` | `VITE_BAIDU_BROWSER_AK` | 百度底图与编辑器地点定位 |
-| 根 `.env` | `REGION_ID` | 默认区域，初始为 `shanghai-new-jiangwan` |
-| 根 `.env` | `REGION_STORAGE_BACKEND=file` | 本地编辑与文件模式读取 |
 
-地图 AK 由使用者自行申请。浏览器 AK 需允许实际使用的本机来源；服务端 AK 和数据库密码不要放进 `VITE_` 变量。AK 留空时仍可使用包内地图、路网与地点快照体验合成模拟。
+地图 AK 留空时，可以使用包内地图、路网与地点快照体验合成模拟；在线计算需要自行配置 AK。浏览器 AK 需允许实际访问来源，服务端 AK 和数据库密码仅放在后端，不写入 `VITE_` 变量。
 
-### 3. 启动与停止
+### 3. 启动、查看状态与停止
 
 双击 `start-demo.bat`，或执行：
 
@@ -88,229 +130,145 @@ if (-not (Test-Path -LiteralPath frontend/.env.local)) {
 | 独立路网编辑器 | [http://127.0.0.1:5174/](http://127.0.0.1:5174/) |
 | 后端 API 文档 | [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) |
 
-启动器会按需构建引擎，启动共用后端和两个独立前端进程，并执行既有的计算链路检查。双击 BAT 只自动打开主站，编辑器手动访问；主站已移除编辑入口，旧 `?mode=editor` 地址不再打开编辑器。
+启动器按需构建 C++ 引擎，启动一个后端和两个前端进程，并执行既有计算链路检查。双击只自动打开主站，编辑器通过独立地址访问；旧 `?mode=editor` 地址不再打开编辑器。
 
 ```powershell
 .\start-demo.bat restart
 .\start-demo.bat stop
-# 可选：改用其他编辑器端口
+# 可选：修改编辑器端口
 .\start-demo.bat restart -EditorPort 5274
 ```
 
-`stop` 会停止本启动器登记的三个进程。修改后端配置后使用 `restart`；端口冲突、日志和其他参数见 [Windows 启动说明](docs/windows-demo-launcher.md)。以上是脚本的使用说明，本次改造未执行启动或测试。
+`stop` 只停止本启动器登记的进程；修改后端配置后使用 `restart`。工具链选择、端口冲突与日志位置见[Windows 启动说明](docs/windows-demo-launcher.md)。
 
-## 路网编辑器
+## Linux 固定图 RPC
 
-编辑器按工作用途组织工具，右侧只展开当前功能需要的面板：
+Python 后端与 C++ RPC 服务应运行在**同一 Linux / WSL2 实例**；当前 RPC 使用本机回环地址。先准备 Linux Python 虚拟环境、C++20 编译器、CMake，以及匹配的 C++ gRPC/Protobuf 库与代码生成器；图快照加载还需要 OpenSSL 3。构建不会自动下载这些原生依赖。
 
-| 类别 | 统一入口 |
-| --- | --- |
-| 基础工具 | 选择与属性、绘制道路、调整结构 |
-| 进阶工具 | 检查与优化、自动建图、区域与发布 |
-| 常用操作 | 保存本地、撤销、重做、图层 |
+从仓库根目录，在已激活的 Linux Python 环境中执行：
 
-可以创建区域、绘制和修正道路、检查路径、审阅局部精化建议、从已有 OSM 道路源图生成路口草案，或框选子区域打包。路网生成与底图轮廓生成分别预览、采纳；空白区域尚不支持一键下载 OSM 并生成完整步行路网。
+```bash
+python -m pip install -r backend/requirements.txt -r backend/requirements-rpc.txt
+python backend/scripts/generate_engine_rpc.py
 
-保存和发布是两个动作：
+cmake -S cpp-engine -B cpp-engine/build/rpc \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=OFF \
+  -DBUILD_RPC_SERVER=ON \
+  -DBUILD_GRAPH_SNAPSHOT_LOADER=ON
+cmake --build cpp-engine/build/rpc --parallel
 
-1. **保存本地**：校验并更新区域包，保留修改前备份。
-2. **进阶 → 区域与发布 → 发布已保存版本**：将完整区域包导入 MySQL 并切换发布指针，前提是已配置数据库。
-
-存在未保存修改或未处理的生成预览时，先处理并保存。旧 `5173` 端口的浏览器草稿不会自动迁移到 `5174`；切换前应在旧编辑页恢复并保存，或导出完整路网 JSON。已保存到后端的区域继续共用。详见 [编辑器操作与发布](docs/network-editor.md)。
-
-## MySQL 初始化、构建与发布
-
-MySQL 是可选组件，默认文件模式无需数据库。首版完整保存区域包版本，包含清单、路网、POI、标定、底图与编辑源文件；没有将节点和路段拆成关系表。
-
-| 模式 | 配置 | 行为 |
-| --- | --- | --- |
-| 本地制作 | `APP_ENV=development`、`REGION_STORAGE_BACKEND=file` | 编辑本地文件，也可通过按钮发布到 MySQL |
-| 数据库展示 | `REGION_STORAGE_BACKEND=mysql` | 启动时加载已发布版本，关闭编辑器 API |
-
-### 1. 创建数据库与业务账号
-
-选择下面一种方式。创建数据库和账号需要数据库管理权限；项目的 `init` 命令只建表，不创建数据库或用户。
-
-**方式 A：使用项目提供的 MySQL 8.4 容器。** 先准备 Docker Desktop 的 Linux containers 和 Docker Compose 2.24+，创建配置：
-
-```powershell
-if (-not (Test-Path -LiteralPath .env.mysql)) {
-    Copy-Item .env.mysql.example .env.mysql
-}
+python backend/scripts/export_graph_snapshot.py \
+  --region-dir data/regions/shanghai-new-jiangwan \
+  --output output/fixed-graph/v1/graph.json
 ```
 
-在 `.env.mysql` 填写 `MYSQL_PASSWORD` 和 `MYSQL_ROOT_PASSWORD`，保留默认数据库 `livingcircle` 与业务账号 `livingcircle`，或统一改成自己的值。共享网络已存在时直接复用：
+导出生成 `graph.json`、`graph.context.json`，并打印 `graphId`。输出路径必须是新路径；更新图时使用新版本目录，不覆盖正在使用的产物。
 
-```powershell
-docker network create vct
-# Windows 编辑器需要连接数据库时，附加仅本机开放端口的覆盖配置。
-docker compose --env-file .env.mysql -p vct-mysql -f deploy/mysql.compose.yml -f deploy/mysql.local.compose.yml up -d
-```
-
-首次启动空数据卷时，MySQL 镜像根据这些变量创建数据库和业务账号。等待数据库初始化完成后再建表；已有数据卷不会因为修改环境文件而重设账号密码。只在 Docker 内部使用数据库时，省略 `-f deploy/mysql.local.compose.yml`，不发布主机端口。
-
-**方式 B：使用已有 MySQL 8.4。** 例如编辑服务通过本机 TCP 连接数据库，可由管理员在 MySQL 客户端执行下列 SQL，先替换密码占位文字：
-
-```sql
-CREATE DATABASE livingcircle
-  CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
-CREATE USER 'livingcircle'@'127.0.0.1'
-  IDENTIFIED BY '替换为你自己的数据库密码';
-GRANT SELECT, INSERT, UPDATE, CREATE, REFERENCES
-  ON livingcircle.* TO 'livingcircle'@'127.0.0.1';
-```
-
-这是本机来源账号示例；若应用来自容器或其他主机，账号的 Host 应匹配实际允许的客户端来源，`MYSQL_HOST` 则填写数据库地址。已有账号按需补充授权，不重复创建。上述权限覆盖当前首版建表、读取和发布操作；账号与授权语义见 [MySQL 官方说明](https://dev.mysql.com/doc/refman/8.4/en/creating-accounts.html)。已有实例还需由管理员配置足够的 `max_allowed_packet`，本项目 Compose 使用 `128M`。
-
-### 2. 配置本地编辑后端并初始化表
-
-根 `.env` 保持文件模式，填写业务账号连接信息。使用方式 A 的本机端口映射时，示例为：
+在实际加载的后端环境中成套配置以下参数，将路径和 ID 替换为这次导出的值：
 
 ```dotenv
-APP_ENV=development
-REGION_STORAGE_BACKEND=file
-MYSQL_HOST=127.0.0.1
-MYSQL_PORT=3306
-MYSQL_DATABASE=livingcircle
-MYSQL_USER=livingcircle
-MYSQL_PASSWORD=替换为上一步业务账号的密码
+CPP_ENGINE_TRANSPORT=grpc
+CPP_ENGINE_RPC_PORT=50051
+CPP_ENGINE_RPC_CAPACITY=2
+CPP_ENGINE_GRAPH_ARTIFACT=/absolute/path/graph.json
+CPP_ENGINE_GRAPH_CONTEXT=/absolute/path/graph.context.json
+CPP_ENGINE_GRAPH_ID=sha256:<导出器给出的64位摘要>
 ```
 
-Windows 进程不能用 Docker 内部服务名 `mysql` 连接数据库。若配置了其他 `MYSQL_LOCAL_PORT`，这里的 `MYSQL_PORT` 也要对应修改。此处填写业务账号密码，不是 `MYSQL_ROOT_PASSWORD`。
+可以将这些值写入仓库根 `.env`，或在启动后端的 shell 中使用 `export` 设置。已有 Windows/Docker 配置时，需核对路径和数据源适用于当前 Linux 环境，不直接沿用 Windows 可执行文件路径。
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r backend/requirements-mysql.txt
-Push-Location backend
-try {
-    ..\.venv\Scripts\python.exe -m app.region_store_cli init
-} finally {
-    Pop-Location
-}
+先在一个终端启动 C++ 服务，使用相同图文件和 ID：
+
+```bash
+./cpp-engine/build/rpc/isochrone_rpc_server \
+  --port 50051 --compute-capacity 2 \
+  --graph-artifact /absolute/path/graph.json \
+  --graph-id 'sha256:<导出器给出的64位摘要>'
 ```
 
-初始化创建三张表：`regions` 保存发布指针，`region_versions` 保存版本与原始清单，`region_files` 保存文件原字节和摘要。API 启动和编辑器发布不会隐式建表。
+再在另一个终端激活同一 Python 环境，从仓库根目录启动后端：
 
-### 3. 导入与发布区域包
-
-重启本地后端，在编辑器中保存区域，再点击“发布已保存版本”。也可以通过命令导入指定目录：
-
-```powershell
-Push-Location backend
-try {
-    ..\.venv\Scripts\python.exe -m app.region_store_cli import ../data/regions/shanghai-new-jiangwan --publish
-    ..\.venv\Scripts\python.exe -m app.region_store_cli list
-} finally {
-    Pop-Location
-}
+```bash
+python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-保存返回的 `version_id`。相同内容重复导入会复用版本，内容改变则生成新的内容版本；导入和可选发布在同一事务中提交。省略 `--publish` 可只导入，之后用 `publish REGION_ID VERSION_ID` 发布。`export REGION_ID VERSION_ID DIRECTORY` 可导出到一个尚不存在的目录，详见 [版本导出与回退](docs/mysql-region-storage.md#导出与回退)。
+后端启动时会通过 Health 核对图身份；缺失或版本不一致时明确报错。前端可在自己的 Node.js 环境通过 `npm --prefix frontend run dev` 启动，默认代理后端 `127.0.0.1:8000`，地址不同时配置 `API_UPSTREAM`。固定图与编辑器应使用不同后端实例；Windows 启动器不负责管理这组 Linux RPC 服务。
 
-编辑器显示“配置已具备”只说明服务端参数和驱动存在，不代表数据库在线或表已初始化。发布失败保留此前的本地保存，不自动重试。
+完整选路、生成依赖和错误边界见[Python 固定图衔接](docs/fixed-graph-python.md)、[服务与图版本契约](cpp-engine/docs/fixed-graph-rpc.md)和[C++ 引擎说明](cpp-engine/README.md)。
 
-### 4. 构建并运行 MySQL 展示后端
+## 路网制作与区域发布
 
-`.env.mysql.example` 默认使用容器内部地址 `MYSQL_HOST=mysql`，以及 `REGION_STORAGE_BACKEND=mysql`、`BACKEND_IMAGE=vct-backend:mysql`、`BACKEND_ENV_FILE=../.env.mysql`。使用同一 Docker 网络时保留这些值；连接外部 MySQL 时改为容器可访问的数据库地址与账号。
+编辑器提供选择与属性、绘制道路、调整结构、检查与优化、自动建图、区域与发布等工具。已有 OSM 道路源图可生成路口草案，再审阅和采纳；空白区域尚不支持一键下载 OSM 并生成完整步行路网。
 
-```powershell
-docker build --build-arg WITH_MYSQL=true -t vct-backend:mysql .
+推荐工作流程：
+
+1. 在文件模式编辑器中选择或创建区域，绘制和修正路网。
+2. 检查连通关系、过街和入口，处理未采纳的生成预览。
+3. **保存本地**，校验并更新区域包，保留修改前备份。
+4. 按需打包迁移，或通过“区域与发布”将已保存版本发布到 MySQL。
+
+保存本地与发布数据库是两个动作。发布失败保留本地保存；已运行的数据库展示服务需要重启才能加载新版本。迁移时保留完整 `data/regions/<id>/`，ZIP 包先解压后使用，不只复制 `network.json`。旧 `5173` 端口的浏览器草稿不会自动迁移到 `5174`，应先恢复并保存或导出。
+
+详见[编辑器操作](docs/network-editor.md)、[区域包格式与打包](docs/region-packages.md)、[原生分块包与容量边界](docs/native-region-package-v2.md)和[路口生成设计](docs/junction-structure-generation-design.md)。原生分块包用于只读发布，编辑后从 v1 制作包重新导出；本次已完成限定范围的[功能验收](docs/native-region-package-validation-2026-11-12.md)，包含真实图转换及新引擎计算一致性核对。
+
+## 可选 MySQL 区域版本存储
+
+默认文件模式无需数据库。MySQL 保留完整区域包的内容版本，并在导入时生成图块、逐条 POI 索引和轻量元数据。路网按 1 km 网格保存完整边与端点，计算前按范围读取；POI 展示按视口与 rank 查询。
+
+| 场景 | 配置与行为 |
+| --- | --- |
+| 本地制作 | `APP_ENV=development`、`REGION_STORAGE_BACKEND=file`；编辑本地包，也可发布已保存版本 |
+| 数据库展示 | `REGION_STORAGE_BACKEND=mysql`；启动只固定发布版本和轻量头信息，图块/资源按需读 SQL，关闭编辑 API |
+
+使用前先创建数据库和业务账号，填写后端的 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD`，安装 `backend/requirements-mysql.txt`。然后在已激活的 Python 环境中，从 `backend/` 执行：
+
+```text
+python -m app.region_store_cli init
+python -m app.region_store_cli import ../data/regions/shanghai-new-jiangwan --publish
+python -m app.region_store_cli list
 ```
 
-如果未通过本地 Python 完成建表和首次导入，可使用镜像中的管理命令完成这两步：
+`init` 执行 001–003 建表脚本，不创建数据库或用户；相同内容导入复用版本，内容改变生成新版本。已有数据库版本须先执行 `backfill <region_id> <version_id>` 生成读取模型，新导入则自动生成。服务不再启动物化临时区域包；读取查询块后仍在内存中计算，不在最短路循环中逐边查 SQL。发布不会自动热切换，数据库故障不回退到旧文件。分析任务仍在进程内存中，重启后需重新提交。
 
-```powershell
-docker compose --env-file .env.mysql -p vct-backend -f deploy/backend.compose.yml run --rm --no-deps backend python -m app.region_store_cli init
-docker compose --env-file .env.mysql -p vct-backend -f deploy/backend.compose.yml run --rm --no-deps backend python -m app.region_store_cli import /app/data/regions/shanghai-new-jiangwan --publish
-```
+`PROVIDER_CACHE_BACKEND=auto` 默认跟随区域存储，MySQL 模式将在线响应、请求合并租约、失败冷却与 QPS 协调一起存入数据库。旧 JSON/SQLite 缓存可用 `app.provider_cache_cli` 显式迁入并保留原获取时间。版本化视口 POI 接口已接前端；本轮没有运行数据库迁移或运行验收，精确 POI 时间及部分路线仍可能补读全图，迁库本身不代表扩区容量已解决。
 
-默认区域已有发布版本后再启动展示后端：
-
-```powershell
-docker compose --env-file .env.mysql -p vct-backend -f deploy/backend.compose.yml up -d
-```
-
-后端默认映射到本机 `8001`。`--env-file` 为 Compose 提供替换变量，`BACKEND_ENV_FILE` 指定注入后端容器的配置，两者用途不同。此服务不会自动继承另一份根 `.env` 的全部配置，需要的服务端地图与助手配置应加入 `.env.mysql`。
-
-新版本发布后，已经运行的 MySQL 展示后端仍使用旧快照，需要显式重启：
-
-```powershell
-docker compose --env-file .env.mysql -p vct-backend -f deploy/backend.compose.yml restart backend
-```
-
-每个服务实例在启动时为每个已发布区域生成一份临时文件快照，现有计算流程读取该快照，运行期间不逐边查询 SQL。启动加载失败不回退仓库旧图；发布不会自动热切换。文件模式编辑服务继续读本地包，不需要改成 MySQL 模式。
-
-### 存储边界
-
-- 单文件上限为 **32 MiB**；Compose 的 `max_allowed_packet` 为 **128 MiB**，列类型的理论容量不代表项目输入上限。
-- 历史版本完整保留，尚无跨版本文件去重或自动清理；运行时仍需要临时磁盘快照。
-- MySQL 保存区域包，不持久化当前分析任务或 Agent 会话；重启后不能继续查询原进程内任务。
-- 数据库账号和密码仅配置在后端。完整配置、操作与回退说明见 [MySQL 区域包存储](docs/mysql-region-storage.md)。
+项目提供 `.env.mysql.example` 和 MySQL 8.4 Compose 配置；容器、建表、发布、导出与回退步骤统一见[MySQL 区域包存储](docs/mysql-region-storage.md)。Windows 连接数据库时使用可达的主机地址，不能直接使用 Docker 内部服务名 `mysql`。
 
 ## Docker 前后端部署
 
-前端镜像只包含生活圈主站；独立编辑器目前使用 Windows／Vite 工作流，没有单独的编辑器 Docker 服务。后端镜像包含 FastAPI 和 C++ CLI，MySQL 驱动通过 `WITH_MYSQL=true` 选择安装。
+默认 Compose 将主站和后端分别构建。前端镜像只包含生活圈主站，后端镜像包含 FastAPI 和 C++ CLI；当前没有独立 RPC 或编辑器 Compose 服务。MySQL 驱动通过后端构建参数 `WITH_MYSQL=true` 选择安装。
 
-### 本机文件模式演示
-
-从 [.env.example](.env.example) 创建或补充 Docker 使用的根 `.env`，填写 `VITE_BAIDU_BROWSER_AK`、`BAIDU_SERVER_AK` 和 `REGION_ID`。这与 Windows 的配置路径用途不同，切换方式时按样例调整，不覆盖已有密钥。
+在仓库根目录的 PowerShell 中准备 Docker 配置；已有 `.env` 时按 [.env.example](.env.example) 补充所需变量：
 
 ```powershell
+if (-not (Test-Path -LiteralPath .env)) {
+    Copy-Item .env.example .env
+}
 docker compose up --build -d
 docker compose logs -f frontend backend
 ```
 
-默认访问 [http://localhost:8000/](http://localhost:8000/)。它与 Windows 后端默认端口相同，选择一种运行方式，或修改 Docker 的 `LOCAL_PORT`。`docker compose down` 停止本组容器，区域数据仍保存在绑定的 `./data` 目录。
+默认访问 [http://localhost:8000/](http://localhost:8000/)，`docker compose down` 停止本组容器，绑定的 `./data` 仍保留。该端口与 Windows 后端默认端口相同，二者同时运行时需调整 `LOCAL_PORT`。
 
-### 连接独立 MySQL 展示后端
+Docker 前端浏览器 AK 使用根配置中的 `VITE_BAIDU_BROWSER_AK` 注入构建；后端在线查询使用 `BAIDU_SERVER_AK`。只改后端地址可调整 `API_UPSTREAM` 并重建前端容器，修改浏览器 AK 则需重新构建前端制品。
 
-完成上一节的 `vct-backend` 部署后，在 `.env.mysql` 中增加前端使用的设置：
+需要分别发布前端、后端或连接 MySQL 时，使用 `deploy/` 下的独立配置，详见[前后端独立部署](docs/frontend-backend-deployment.md)。默认入口绑定本机回环，容器启动不等于已经发布到公网。
 
-```dotenv
-VITE_BAIDU_BROWSER_AK=替换为你的浏览器AK
-FRONTEND_IMAGE=vct-frontend:local
-API_UPSTREAM=http://backend:8000
-LOCAL_PORT=8080
-```
+## 文档索引与当前边界
 
-仅使用包内地图时浏览器 AK 可留空。随后分别构建并发布前端：
+| 主题 | 文档 |
+| --- | --- |
+| 使用与部署 | [Windows 启动](docs/windows-demo-launcher.md) · [前后端部署](docs/frontend-backend-deployment.md) |
+| 数据与编辑 | [区域包](docs/region-packages.md) · [编辑器](docs/network-editor.md) · [MySQL 存储](docs/mysql-region-storage.md) |
+| 算法与协议 | [在线计算](backend/README.md) · [C++ 引擎](cpp-engine/README.md) · [v2 契约](contracts/engine-v2.README.md) |
+| RPC 与资源 | [固定图 Python 衔接](docs/fixed-graph-python.md) · [固定图 RPC](cpp-engine/docs/fixed-graph-rpc.md) · [分析调度](docs/analysis-scheduling.md) |
+| 性能证据 | [2026-11-05 Linux 对照](docs/analysis-load-test-report-2026-11-05.md) · [2026-11-04 Windows 记录](docs/analysis-load-test-report-2026-11-04.md) |
 
-```powershell
-docker compose --env-file .env.mysql build frontend
-docker compose --env-file .env.mysql -p vct-frontend -f deploy/frontend.compose.yml up -d
-```
+Linux 固定图的构建、主点 HTTP 联调和上述负载压测已有运行记录。错误版本、设施与路线的同版调用、取消、在途关闭及资源峰值等专项场景，不因本轮压测完成而视为全部验收通过。MySQL 发布和 Docker 部署也不在该压测的验证范围内。
 
-访问 [http://localhost:8080/](http://localhost:8080/)。前端 Nginx 通过同一 Docker 网络访问后端，浏览器仍请求相对地址 `/api`。默认端口只绑定本机回环；域名、远程入口和 HTTPS 需另行配置，并不因容器启动而自动发布到公网。
+各设计文档保留阶段性记录，较早的“尚未运行”描述对应当时交付状态；当前运行证据以注明日期的报告为准。压测工具、可选依赖和原始记录保存在项目外临时目录，仓库保留方法、结果和限制。
 
-前后端可以分别构建、更新和重建。只改后端地址时调整 `API_UPSTREAM` 并重建前端容器，无需重建 Vue；修改浏览器 AK 时需要重建前端制品。详细步骤见 [前后端独立部署](docs/frontend-backend-deployment.md)。
+## 许可与数据来源
 
-## 可选生活圈助手
-
-助手默认关闭。完成当前起点的生活圈分析后，可询问“最近的医院怎么走”“这两家哪家步行更快”，由助手调用现有地点和路线工具。候选不完整时会说明比较范围。
-
-在实际加载的后端 `.env` 中配置：
-
-```dotenv
-AGENT_ENABLED=true
-AGENT_API_BASE_URL=https://your-api.example/v1
-AGENT_API_KEY=替换为你的模型API密钥
-AGENT_MODEL=替换为服务商支持的模型名称
-```
-
-服务需支持 Responses API、函数工具调用、`store:false` 和 `reasoning.encrypted_content`；后端会在根地址后追加 `/responses`。模型密钥与地图 AK 独立，均不进入前端。超时、并发和调用次数沿用默认值，配置与接口见 [生活圈 Agent 说明](docs/life-circle-agent.md)。
-
-## 数据、文档与当前状态
-
-迁移区域时保留完整的 `data/regions/<id>/`，ZIP 包先解压再使用。迁移到另一台电脑后重新安装依赖并配置自己的密钥，不复制旧虚拟环境和前端依赖目录。
-
-- [区域包格式、制作与打包](docs/region-packages.md)
-- [路网编辑器与工具栏](docs/network-editor.md)
-- [Windows 启动参数](docs/windows-demo-launcher.md)
-- [MySQL 初始化、发布与回退](docs/mysql-region-storage.md)
-- [前后端独立部署](docs/frontend-backend-deployment.md)
-- [在线算法与后端接口](backend/README.md)
-- [C++ 算法、构建与可选 gRPC](cpp-engine/README.md)
-- [Python ↔ C++ 数据契约](contracts/engine-v2.README.md)
-
-本次编辑器拆分、工具栏整理与 MySQL 接入已完成源码、配置和文档静态审阅，尚未执行新增功能的数据库连接、导入发布、镜像构建或运行测试。本文命令是使用说明，不是本次运行验收记录；没有性能提升或容量上限的实测结论。Redis 与 C++ 直接加载数据库版本仍为后续工作。
-
-项目代码采用 [MIT License](LICENSE)。OSM 衍生区域资源须保留 OpenStreetMap contributors 署名及 ODbL 来源说明；百度地图服务和数据另遵循其使用条件。
+项目代码采用 [MIT License](LICENSE)。OSM 衍生资源保留 OpenStreetMap contributors 署名及 ODbL 来源说明；百度地图服务与数据遵循其使用条件。迁移项目时重新安装依赖并配置自己的密钥，不复制旧虚拟环境或前端依赖目录。

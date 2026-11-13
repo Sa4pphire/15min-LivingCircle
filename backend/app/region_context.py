@@ -33,7 +33,7 @@ def selection_bounds(bounds):
 
 
 def query_frame(region, bounds):
-    graph = region.graph()
+    graph = region.graph_header()
     key = 'originWgs84' if 'originWgs84' in graph else 'originBd09'
     origin = graph[key]
     scale_x = 111320 * math.cos(math.radians(origin['lat']))

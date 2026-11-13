@@ -13,20 +13,26 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from .analysis_scheduler import AnalysisScheduler, ScheduledAnalysis
 from .analysis_errors import analysis_error_code
 from .agent_api import router as agent_router
 from .agent_config import AgentConfig
 from .agent_runtime import AgentError, AgentRuntime
+from .agent_navigation import AgentNavigation
+from .navigation import NavigationService
+from .navigation_api import router as navigation_router
 from .agent_tools import ToolError
 from .engine import (EngineBusy, EngineError, check_engine, engine_wait_scope,
                      get_engine_runtime, run_engine)
 from .fixed_graph import FixedGraphContext, load_fixed_graph_context
 from .local_experiment import (build_local_experiment_result,
                                load_local_experiment_request)
-from .network import UnsupportedAreaError, build_analysis_result, load_engine_request
+from .network import UnsupportedAreaError, build_analysis_result
+from .graph_limits import GraphLimitExceeded
+from .spatial_context import load_spatial_analysis_context
+from .spatial_requests import prepare_spatial_request, complete_spatial_payload
 from .pois import CATEGORIES, PoiService, add_poi_result, enrich_engine_pois
 from .poi_routes import PoiRouteStore, RouteUnavailable
 from .sampled_poi_routes import route_sampled_poi
@@ -47,8 +53,11 @@ from .schemas import (
 )
 from .settings import settings
 from .shutdown import shutdown_services
-from .region_package import load_region, load_region_by_id, list_display_regions, validate_region_center
+from .region_package import load_region, list_display_regions, validate_region_center
 from .region_storage import initialize_region_storage, close_region_storage
+from .region_access import resolve_region, viewport_pois, RegionVersionUnavailable
+from .mysql_regions import RegionStoreError
+from .cache import ProviderCacheUnavailable
 
 analysis_logger = logging.getLogger("livingcircle.analysis")
 analysis_logger.setLevel(logging.INFO)
@@ -74,8 +83,11 @@ async def lifespan(application: FastAPI):
                                   forget_context=_poi_routes.forget)
     application.state.analysis_scheduler = scheduler
     agent_runtime = None
+    navigation_service = NavigationService(
+        fixed_selector=lambda identity, version: _select_fixed_graph(identity, None, version))
+    application.state.navigation_service = navigation_service
     try:
-        # Pin SQL releases once for this lifetime. No database work on requests.
+        # Pin release headers once; SQL chunks/assets are read on demand.
         await _prepare_analysis_input(initialize_region_storage)
         if settings.cpp_engine_graph_artifact is not None:
             _fixed_graph_context = await _prepare_analysis_input(partial(
@@ -88,7 +100,8 @@ async def lifespan(application: FastAPI):
                 raise EngineError(engine_health.detail or "固定图 RPC 服务尚未准备好",
                                   code="ENGINE_CONFIGURATION_ERROR")
         await scheduler.start()
-        agent_runtime = AgentRuntime(AgentConfig.from_env(), _resolve_agent_context, _route_agent_poi)
+        agent_runtime = AgentRuntime(AgentConfig.from_env(), _resolve_agent_context, _route_agent_poi,
+                                     navigation=AgentNavigation(), poi_routes=_poi_routes)
         application.state.agent_runtime = agent_runtime
         yield
     finally:
@@ -96,12 +109,13 @@ async def lifespan(application: FastAPI):
         # must not postpone the existing shared five-second drain deadline.
         scheduler.stop_accepting()
         engine_runtime.begin_drain()
+        navigation_service.closed = True
         if agent_runtime is not None:
             agent_runtime.closed = True
 
         async def cleanup():
             global _fixed_graph_context
-            operations = [shutdown_services(scheduler, engine_runtime)]
+            operations = [shutdown_services(scheduler, engine_runtime), navigation_service.close()]
             if agent_runtime is not None:
                 operations.append(agent_runtime.close())
             try:
@@ -140,12 +154,19 @@ if settings.network_editor_enabled:
     from .network_editor import router as network_editor_router
     app.include_router(network_editor_router)
 app.include_router(agent_router)
+app.include_router(navigation_router)
 
 
 @app.get("/api/v1/capabilities")
 async def runtime_capabilities() -> JSONResponse:
     # Publish only UI capabilities, never configuration or credentials.
-    return JSONResponse({"networkEditor": settings.network_editor_enabled},
+    editable = settings.network_editor_enabled
+    if editable:
+        try:
+            editable = await asyncio.to_thread(lambda: not load_region(verify_chunks=False).is_chunked)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(503, detail={"message": f"区域包无法加载：{exc}"}) from exc
+    return JSONResponse({"networkEditor": editable},
                         headers={"Cache-Control": "no-store"})
 
 
@@ -156,34 +177,44 @@ async def engine_busy_response(_request: Request, exc: EngineBusy) -> JSONRespon
                         headers={"Retry-After": "1"})
 
 
+@app.exception_handler(GraphLimitExceeded)
+async def graph_input_limit_response(_request: Request, exc: GraphLimitExceeded) -> JSONResponse:
+    return JSONResponse(status_code=422,
+                        content={"detail": {"code": exc.code, "message": str(exc)}})
+
+
 @app.get("/api/v1/region")
 async def active_region() -> dict:
     try:
-        return load_region().public_metadata()
+        return await asyncio.to_thread(lambda: load_region(verify_chunks=False).public_metadata())
+    except RegionStoreError:
+        raise
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise HTTPException(503, detail={"message": f"区域包无法加载：{exc}"}) from exc
 
 
 @app.get("/api/v1/region/assets/{asset}")
-async def region_asset(asset: str) -> FileResponse:
+async def region_asset(asset: str) -> Response:
     if asset not in ("context", "alignment", "pois"):
         raise HTTPException(404, detail="Unknown region asset")
     try:
-        region = load_region()
-        return FileResponse(region.file(asset), media_type="application/json",
-                            headers={"Cache-Control": "no-cache"})
+        return await asyncio.to_thread(lambda: _asset_response(load_region(verify_chunks=False), asset))
+    except RegionStoreError:
+        raise
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise HTTPException(503, detail={"message": f"区域资源无法加载：{exc}"}) from exc
 
 
 @app.get('/api/v1/regions')
 async def display_regions() -> dict:
-    return list_display_regions()
+    return await asyncio.to_thread(list_display_regions)
 
 
-def _display_region(identity: str):
+def _display_region(identity: str, version: str | None = None):
     try:
-        return load_region_by_id(identity)
+        return resolve_region(identity, version)
+    except (RegionStoreError, RegionVersionUnavailable):
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(404, detail={'code': 'REGION_NOT_FOUND', 'message': '区域包不存在，请刷新列表。'}) from exc
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -193,26 +224,87 @@ def _display_region(identity: str):
 @app.get('/api/v1/regions/{region_id}')
 async def display_region_metadata(region_id: str) -> dict:
     try:
-        return _display_region(region_id).public_metadata(asset_base=f'/api/v1/regions/{region_id}/assets')
+        return await asyncio.to_thread(lambda: _display_region(region_id).public_metadata(
+            asset_base=f'/api/v1/regions/{region_id}/assets'))
+    except RegionStoreError:
+        raise
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise HTTPException(422, detail={'code': 'INVALID_REGION_PACKAGE', 'message': str(exc)}) from exc
 
 
 @app.get('/api/v1/regions/{region_id}/assets/{asset}')
-async def display_region_asset(region_id: str, asset: str) -> FileResponse:
+async def display_region_asset(region_id: str, asset: str) -> Response:
     if asset not in ('context', 'alignment', 'pois'):
         raise HTTPException(404, detail='Unknown region asset')
-    return FileResponse(_display_region(region_id).file(asset), media_type='application/json',
-                        headers={'Cache-Control': 'no-cache'})
+    return await asyncio.to_thread(lambda: _asset_response(_display_region(region_id), asset))
 
 
-def _analysis_region(identity: str | None):
+def _asset_response(region, asset, *, immutable=False):
+    if asset not in ('context', 'alignment', 'pois') or asset not in region.manifest['files']:
+        raise HTTPException(404, detail='Unknown region asset')
+    content = region.read_asset(asset)
+    checksum = region.manifest['sha256'][asset]
+    return Response(content, media_type='application/json', headers={
+        'ETag': f'"{checksum}"',
+        'Cache-Control': 'public, max-age=31536000, immutable' if immutable else 'no-cache'})
+
+
+@app.exception_handler(RegionStoreError)
+@app.exception_handler(ProviderCacheUnavailable)
+async def region_store_error(_request, _exc):
+    return JSONResponse(status_code=503, content={'detail': {
+        'code': 'STORAGE_UNAVAILABLE', 'message': '区域数据库或共享缓存暂时不可用，请稍后重试。'}})
+
+
+@app.exception_handler(RegionVersionUnavailable)
+async def region_version_error(_request, exc):
+    return JSONResponse(status_code=409, content={'detail': {
+        'code': 'REGION_VERSION_UNAVAILABLE', 'message': str(exc)}})
+
+
+@app.get('/api/v1/regions/{region_id}/versions/{version}/assets/{asset}')
+async def versioned_region_asset(region_id: str, version: str, asset: str):
+    return await asyncio.to_thread(lambda: _asset_response(
+        _display_region(region_id, version), asset, immutable=True))
+
+
+@app.get('/api/v1/regions/{region_id}/pois')
+async def query_region_pois(region_id: str, bbox: str,
+                           coordType: str = 'localMeters', maxRank: int = Query(3, ge=1, le=3),
+                           categories: str = '', limit: int = Query(500, ge=1, le=1000),
+                           cursor: str | None = None):
+    return await _query_region_pois(region_id, None, bbox, coordType, maxRank, categories, limit, cursor)
+
+
+@app.get('/api/v1/regions/{region_id}/versions/{version}/pois')
+async def query_versioned_region_pois(region_id: str, version: str, bbox: str,
+                                     coordType: str = 'localMeters', maxRank: int = Query(3, ge=1, le=3),
+                                     categories: str = '', limit: int = Query(500, ge=1, le=1000),
+                                     cursor: str | None = None):
+    return await _query_region_pois(region_id, version, bbox, coordType, maxRank, categories, limit, cursor)
+
+
+async def _query_region_pois(region_id, version, bbox, coordType, maxRank, categories, limit, cursor):
+    if coordType != 'localMeters':
+        raise HTTPException(422, detail={'code': 'INVALID_POI_QUERY', 'message': '视口范围须使用区域本地米制坐标。'})
+    try:
+        bounds = [float(value) for value in bbox.split(',')]
+        keys = tuple(dict.fromkeys(value for value in categories.split(',') if value))
+        return await asyncio.to_thread(lambda: viewport_pois(_display_region(region_id, version), bounds,
+            max_rank=maxRank, categories=keys, limit=limit, cursor=cursor))
+    except (RegionStoreError, RegionVersionUnavailable):
+        raise
+    except ValueError as exc:
+        raise HTTPException(422, detail={'code': 'INVALID_POI_QUERY', 'message': str(exc)}) from exc
+
+
+def _analysis_region(identity: str | None, version: str | None = None):
     if identity is None:
-        if settings.region_storage_backend == 'file':
+        if settings.region_storage_backend == 'file' and version is None:
             return None
         identity = settings.region_id
-    region = _display_region(identity)
-    if not region.graph()['edges']:
+    region = _display_region(identity, version)
+    if not region.public_metadata()['edgeCount']:
         raise HTTPException(422, detail={'code': 'REGION_NOT_READY', 'message': '该区域尚无路网，请先在编辑器中保存步行通道。'})
     return region
 
@@ -281,7 +373,7 @@ async def health() -> HealthResponse:
 
 @app.get("/api/v1/presets")
 async def presets() -> dict:
-    region = load_region().public_metadata()
+    region = await asyncio.to_thread(lambda: load_region(verify_chunks=False).public_metadata())
     return {
         "items": [
             {
@@ -331,9 +423,17 @@ async def _run_analysis(analysis_id: str, engine_input: dict,
             report['metadata']['regionId'] = metadata['regionId']
         if metadata.get('packageVersionId'):
             report['metadata']['packageVersionId'] = metadata['packageVersionId']
+        for key in ('readModelVersion', 'storageBackend'):
+            if metadata.get(key) is not None:
+                report['metadata'][key] = metadata[key]
         if metadata.get('graphId'):
             report['metadata']['graphId'] = metadata['graphId']
         report['metadata']['engineInputMode'] = metadata.get('engineInputMode', 'full_graph')
+        if 'graphReadStages' in metadata:
+            report['metadata']['graphReadStages'] = metadata['graphReadStages']
+            report['metadata']['networkRevision'] = metadata['networkRevision']
+            report['metadata']['sourceNodeCount'] = metadata['networkNodeCount']
+            report['metadata']['sourceEdgeCount'] = metadata['networkEdgeCount']
         analysis.timingsMs["report"] = round((perf_counter() - before) * 1000, 3)
         report["metadata"].update({"timingsMs": dict(analysis.timingsMs),
                                   "engineBuildMode": result.get("diagnostics", {}).get("buildMode", "unknown"),
@@ -374,6 +474,11 @@ async def _run_analysis(analysis_id: str, engine_input: dict,
     original_facilities = engine_input.get("facilities", [])
     geometry_revision = 1
     try:
+        # POI binding and facilitiesOnly promise exact times/side selection even
+        # outside 900 seconds. Expand this stage explicitly, after publishing
+        # the budget-scoped first result; keep the same immutable source version.
+        engine_input = await asyncio.to_thread(complete_spatial_payload,
+            engine_input, network_meta, reason='poi_binding_and_exact_times')
         before = perf_counter()
         await enrich_engine_pois(engine_input, network_meta, center, refresh=refresh_pois,
                                  engine_result=engine_result, cache_only=not refresh_pois)
@@ -429,6 +534,7 @@ async def _run_sampled_task(
     analysis_id: str,
     center: CenterPoint,
     region_id: str | None = None,
+    package_version_id: str | None = None,
 ) -> None:
     analysis = _sampled_analyses[analysis_id]
     analysis.status = "running"
@@ -450,6 +556,7 @@ async def _run_sampled_task(
                 client,
                 center,
                 **({'region_id': region_id} if region_id else {}),
+                **({'package_version_id': package_version_id} if package_version_id else {}),
             )
 
         analysis.result = result
@@ -491,8 +598,8 @@ async def _run_local_experiment(experiment_id: str, engine_input: dict,
             engine_result = await run_engine(engine_input)
         experiment.result = add_poi_result(build_local_experiment_result(engine_result, network_meta),
                                           engine_result, network_meta)
-        for key in ('regionId', 'packageVersionId'):
-            if network_meta.get(key):
+        for key in ('regionId', 'packageVersionId', 'readModelVersion', 'storageBackend', 'graphReadStages'):
+            if network_meta.get(key) is not None:
                 experiment.result['metadata'][key] = network_meta[key]
         experiment.status = "completed"
         experiment.progress = Progress(stage="completed", percent=100)
@@ -505,24 +612,28 @@ async def _run_local_experiment(experiment_id: str, engine_input: dict,
 
 def _load_analysis_input(request: AnalysisRequest, network_path: Path | None):
     """Only file/input preparation runs in the thread pool, not admission/state."""
-    fixed = _select_fixed_graph(request.regionId, network_path)
+    fixed = _select_fixed_graph(request.regionId, network_path, request.packageVersionId)
     if fixed is not None:
         engine_input, network_meta = fixed.prepare_request(request.center, request.originEdgeId)
         return (engine_input, network_meta, request.center,
                 request.includePois, request.refreshPois)
-    region = _analysis_region(request.regionId)
-    if region:
-        network_path = region.file('network')
-    engine_input, network_meta = load_engine_request(
-        request.center, request.originEdgeId, network_path=network_path)
-    if region:
-        network_meta['regionId'] = region.manifest['id']
-        network_meta['packageVersionId'] = region.storage_version
+    try:
+        context = load_spatial_analysis_context(request.regionId, network_path, request.packageVersionId)
+        engine_input, network_meta = prepare_spatial_request(context, request.center, request.originEdgeId)
+    except (RegionStoreError, RegionVersionUnavailable, GraphLimitExceeded):
+        raise
+    except FileNotFoundError as exc:
+        if request.regionId is not None:
+            raise HTTPException(404, detail={'code': 'REGION_NOT_FOUND', 'message': '区域包不存在，请刷新列表。'}) from exc
+        raise UnsupportedAreaError(f'步行路网文件不可用：{exc}') from exc
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise UnsupportedAreaError(f'步行路网文件无效：{exc}') from exc
     return (engine_input, network_meta, request.center,
             request.includePois, request.refreshPois)
 
 
-def _select_fixed_graph(region_id: str | None, network_path: Path | None) -> FixedGraphContext | None:
+def _select_fixed_graph(region_id: str | None, network_path: Path | None,
+                        package_version_id: str | None = None) -> FixedGraphContext | None:
     """Select before reading editable files, following existing region precedence.
 
     An explicit region chooses its graph for either analysis endpoint. Without
@@ -531,6 +642,10 @@ def _select_fixed_graph(region_id: str | None, network_path: Path | None) -> Fix
     """
     fixed = _fixed_graph_context
     if fixed is None:
+        return None
+    # Older exports may lack a package version. A pinned request must instead
+    # read its own snapshot; Compute still accepts ordinary graph input on gRPC.
+    if package_version_id is not None and fixed._metadata.get('packageVersionId') != package_version_id:
         return None
     if region_id is not None:
         return fixed if region_id == fixed.region_id else None
@@ -545,21 +660,22 @@ def _select_fixed_graph(region_id: str | None, network_path: Path | None) -> Fix
 
 
 def _load_sampled_input(request: AnalysisRequest):
-    region = _analysis_region(request.regionId)
+    region = _analysis_region(request.regionId or settings.region_id, request.packageVersionId)
     try:
         validate_region_center(request.center, region)
+    except RegionStoreError:
+        raise
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise UnsupportedAreaError(str(exc)) from exc
-    return request.center, request.regionId
+    version = region.storage_version if region.storage_backend == 'mysql' else region.data_version
+    return request.center, region.manifest['id'], version
 
 
 def _load_local_experiment_input(request: LocalExperimentRequest,
                                  network_path: Path | None):
     region = load_region() if settings.region_storage_backend == 'mysql' else None
-    if region is not None:
-        network_path = region.file('network')
     engine_input, network_meta = load_local_experiment_request(
-        request.center, request.originEdgeId, network_path=network_path)
+        request.center, request.originEdgeId, network_path=network_path, region=region)
     if region is not None:
         network_meta['regionId'] = region.manifest['id']
         network_meta['packageVersionId'] = region.storage_version
@@ -684,16 +800,21 @@ async def create_local_experiment(request: LocalExperimentRequest) -> AnalysisAc
 async def search_pois(request: PoiSearchRequest) -> dict:
     """Cached POI discovery only, without asserting entrances or walkability."""
     try:
-        region = _display_region(request.regionId) if request.regionId else load_region()
+        region = await asyncio.to_thread(resolve_region, request.regionId, request.packageVersionId)
         service = PoiService(region=region)
+    except (RegionStoreError, RegionVersionUnavailable):
+        raise
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise HTTPException(status_code=503, detail={"code": "POI_CACHE_UNAVAILABLE",
                             "message": "POI 缓存不可用，未调用百度接口，请检查缓存目录权限。"}) from exc
     try:
         items, metadata = await service.search(request.center, request.radiusMeters,
                                                request.categories, refresh=request.refresh)
-        return {"items": items, "metadata": metadata,
+        version = region.storage_version if region.storage_backend == 'mysql' else region.data_version
+        return {"items": items, "metadata": {**metadata, 'packageVersionId': version},
                 "categoryLabels": {key: CATEGORIES[key]["label"] for key in request.categories}}
+    except (RegionStoreError, ProviderCacheUnavailable):
+        raise
     except ValueError as exc:
         raise HTTPException(422, detail={'code': 'INVALID_POI_QUERY', 'message': str(exc)}) from exc
     except (OSError, sqlite3.Error) as exc:
@@ -710,7 +831,7 @@ async def route_analysis_poi(analysis_id: str, request: PoiRouteRequest) -> dict
     except RouteUnavailable as exc:
         raise HTTPException(status_code=409 if exc.code == "ROUTE_CONTEXT_EXPIRED" else 404,
                             detail={"code": exc.code, "message": str(exc)}) from exc
-    except EngineBusy:
+    except (EngineBusy, GraphLimitExceeded):
         raise
     except (EngineError, ValueError, KeyError, TypeError) as exc:
         raise HTTPException(status_code=503,

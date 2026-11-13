@@ -48,6 +48,7 @@ SYNTHETIC_NETWORK_PATH = _repo_path(os.getenv(
 class Settings:
     region_id: str = REGION_ID
     region_storage_backend: str = os.getenv("REGION_STORAGE_BACKEND", "file")
+    provider_cache_backend: str = os.getenv("PROVIDER_CACHE_BACKEND", "auto")
     app_env: str = os.getenv("APP_ENV", "development")
     local_container_editor: bool = os.getenv(
         "LOCAL_CONTAINER_EDITOR", "false").strip().lower() in ("true", "1")
@@ -85,6 +86,10 @@ class Settings:
     baidu_max_retries: int = int(
     os.getenv("BAIDU_MAX_RETRIES", "2")
     )
+    # Explicit navigation search stays within this configured administrative area.
+    # This search boundary does not enlarge the selected region's walking graph.
+    navigation_search_region: str = os.getenv("NAVIGATION_SEARCH_REGION", "上海市").strip()
+    navigation_max_access_meters: float = float(os.getenv("NAVIGATION_MAX_ACCESS_METERS", "100"))
     cache_ttl_hours: int = int(
         os.getenv("CACHE_TTL_HOURS", "24")
     )
@@ -103,8 +108,15 @@ class Settings:
         "POI_MAP_ASSET_PATH", str(REGION_ROOT / "alignment.bd09.json")))
 
     def __post_init__(self) -> None:
+        import math
+        if not self.navigation_search_region or len(self.navigation_search_region) > 80:
+            raise ValueError('NAVIGATION_SEARCH_REGION must name a city or district')
+        if not math.isfinite(self.navigation_max_access_meters) or not 0 < self.navigation_max_access_meters <= 1000:
+            raise ValueError('NAVIGATION_MAX_ACCESS_METERS must be in (0, 1000]')
         if self.region_storage_backend not in ("file", "mysql"):
             raise ValueError("REGION_STORAGE_BACKEND must be file or mysql")
+        if self.provider_cache_backend not in ('auto', 'file', 'mysql'):
+            raise ValueError('PROVIDER_CACHE_BACKEND must be auto, file or mysql')
         if self.cpp_engine_transport not in ("subprocess", "grpc"):
             raise ValueError("CPP_ENGINE_TRANSPORT must be subprocess or grpc")
         if type(self.cpp_engine_rpc_port) is not int or not 1 <= self.cpp_engine_rpc_port <= 65535:

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 
 #include "detail/computation_graph.hpp"
@@ -77,10 +78,17 @@ EngineResult compute_validated(const RoadGraph& graph,
   const auto& adjacency = state.adjacency;
   std::vector<std::size_t> previous_nodes, previous_edges;
   record_stage("graphBuild");
+  // Facility times and routes retain exact connected-but-over-budget results.
+  const std::optional<double> max_arrival_seconds =
+      !request.local_experiment && request.facilities.empty() &&
+      !request.route_facility_id && !request.facilities_only
+          ? std::optional<double>{request.threshold_seconds}
+          : std::nullopt;
   const std::vector<double> arrival = detail::shortest_times(adjacency, {{
       origin_index, access_seconds}}, control,
       request.route_facility_id ? &previous_nodes : nullptr,
-      request.route_facility_id ? &previous_edges : nullptr);
+      request.route_facility_id ? &previous_edges : nullptr,
+      max_arrival_seconds);
   record_stage("dijkstra");
   for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
     control.Poll();
@@ -96,10 +104,10 @@ EngineResult compute_validated(const RoadGraph& graph,
   detail::append_facility_results(graph, request, snap, access_seconds, state,
       arrival, previous_nodes, previous_edges, result, control);
 
-  // POI clicks need only graph traversal and path recovery, not rasterization,
-  // polygon buffering or per-category coverage analysis.
+  // Legacy routes and batch times retain their complete distance results,
+  // but need no rasterization or coverage analysis.
   record_stage("facilityTimes");
-  if (request.route_only || request.facilities_only) {
+  if (request.facilities_only || request.route_only) {
     control.Checkpoint();
     return result;
   }
@@ -138,11 +146,16 @@ EngineResult compute_validated(const RoadGraph& graph,
 
 void validate_graph(const EngineInput& input) {
   detail::validate_schema_version(input.schema_version);
-  detail::validate_input(input.graph, input.request, ExecutionControl{});
+  if (input.route_request) {
+    detail::validate_input(input.graph, detail::route_geometry_request(*input.route_request), ExecutionControl{});
+  } else {
+    detail::validate_input(input.graph, input.request, ExecutionControl{});
+  }
 }
 
 EngineResult compute_reachability(const EngineInput& input) {
   detail::validate_schema_version(input.schema_version);
+  if (input.route_request) throw std::invalid_argument("use compute_route for route requests");
   return compute_reachability(input.graph, input.request);
 }
 

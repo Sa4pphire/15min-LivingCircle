@@ -88,6 +88,7 @@ export function normalizeCppReport(report, origin) {
   return {
     schemaVersion: 1,
     source: "synthetic-cpp-engine",
+    packageVersionId: report.metadata.packageVersionId ?? null,
     coordinateSystem: "preview-local-v1",
     origin: { x: origin.x, y: origin.y },
     displayArea: { type: "polygon", geometry: localizeGeometry(report.isochrone?.geometry) },
@@ -139,10 +140,12 @@ export async function requestCppMapAnalysis({ origin, includePois = true, refres
     throw new Error("INVALID_ANALYSIS_ORIGIN");
   }
   const [lng, lat] = localToWgs([origin.x, origin.y], previewOrigin());
+  const region = getActiveRegion();
   const accepted = await responseJson(await fetchImpl("/api/v1/synthetic-analyses", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ regionId: getActiveRegion().id, center: { lng, lat, coordType: previewCoordType() }, minutes: 15, includePois, refreshPois }),
+    body: JSON.stringify({ regionId: region.id, packageVersionId: region.packageVersionId ?? undefined,
+      center: { lng, lat, coordType: previewCoordType() }, minutes: 15, includePois, refreshPois }),
     signal,
   }));
   if (!accepted.analysisId) throw new Error("MISSING_ANALYSIS_ID");
@@ -157,6 +160,9 @@ export async function requestCppMapAnalysis({ origin, includePois = true, refres
     onProgress?.({ stage: state.progress?.stage, poiStatus: state.poiStatus,
       timingsMs: state.timingsMs ?? {}, status: state.status });
     if (state.result && latestRevision !== (state.resultRevision ?? 1)) {
+      if (region.packageVersionId && state.result.metadata?.packageVersionId !== region.packageVersionId) {
+        throw new Error("区域数据版本与分析结果不一致，请重新选择区域。");
+      }
       const normalized = normalizeCppReport(state.result, origin);
       // Enrichment updates POIs, not the viewport or already computed map ink.
       if (latestResult && normalized.geometryRevision !== null &&
@@ -197,7 +203,7 @@ export async function requestCppPoiRoute({ analysisId, poiId }, { signal, fetchI
 // Shared by direct POI requests and already-calculated Agent routes. No I/O.
 export function normalizeCppPoiRoute(route, { analysisId, poiId }) {
   if (route?.analysisId !== analysisId || route?.poiId !== poiId ||
-    route.algorithm !== "dijkstra" || route.coordType !== previewCoordType() ||
+    !["dijkstra", "astar"].includes(route.algorithm) || route.coordType !== previewCoordType() ||
     !["ready", "unmapped", "unreachable"].includes(route.status)) {
     throw new Error("INVALID_CPP_POI_ROUTE");
   }

@@ -1,4 +1,5 @@
 #include "isochrone/json_io.hpp"
+#include "isochrone/input_limits.hpp"
 
 #include <cctype>
 #include <charconv>
@@ -336,7 +337,7 @@ EdgeKind edge_kind(const std::string& value) {
 }
 
 JsonValue parse_root(std::string_view input) {
-  if (input.size() > 20'000'000) {
+  if (input.size() > input_limits::kMaxJsonBytes) {
     throw std::invalid_argument("engine input is too large");
   }
   JsonValue root = Parser(input).parse();
@@ -366,7 +367,8 @@ RoadGraph parse_graph_fields(const JsonValue& root, bool canonical_only = false)
   const auto& edges = array(field(root, "edges"));
   // The synthetic full-map fixture duplicates major-road centreline vertices
   // into separated sidewalk sides. Keep a bounded input, but allow that graph.
-  if (nodes.size() > 30'000 || edges.size() > 50'000) {
+  if (nodes.size() > input_limits::kMaxGraphNodes ||
+      edges.size() > input_limits::kMaxGraphEdges) {
     throw std::invalid_argument("walking graph exceeds engine limits");
   }
   result.nodes.reserve(nodes.size());
@@ -421,39 +423,43 @@ RoadGraph parse_graph_fields(const JsonValue& root, bool canonical_only = false)
   return result;
 }
 
+FacilityAccess parse_facility(const JsonValue& value) {
+  FacilityAccess facility;
+  facility.id = string(field(value, "id"));
+  if (const auto* category = optional_field(value, "category")) {
+    facility.category = string(*category);
+  }
+  if (const auto* entrances = optional_field(value, "entrances")) {
+    if (array(*entrances).size() > 100) {
+      throw std::invalid_argument("too many entrances for one facility");
+    }
+    for (const auto& entry : array(*entrances)) {
+      FacilityEntrance entrance;
+      entrance.id = string(field(entry, "id"));
+      entrance.access_edge_id = string(field(entry, "accessEdgeId"));
+      entrance.street_access_point =
+          path_point(field(entry, "streetAccessPointMeters"));
+      if (const auto* path = optional_field(entry, "accessPathMeters")) {
+        for (const auto& coordinate : array(*path)) {
+          entrance.access_path.push_back(path_point(coordinate));
+        }
+      }
+      facility.entrances.push_back(std::move(entrance));
+    }
+  } else {
+    facility.access_edge_id = string(field(value, "accessEdgeId"));
+    facility.access_point = path_point(field(value, "accessPointMeters"));
+  }
+  return facility;
+}
+
 void parse_request_collections(const JsonValue& root, AnalysisRequest& result) {
   if (const auto* facilities = optional_field(root, "facilities")) {
     if (array(*facilities).size() > 10'000) {
       throw std::invalid_argument("too many facilities");
     }
     for (const auto& value : array(*facilities)) {
-      FacilityAccess facility;
-      facility.id = string(field(value, "id"));
-      if (const auto* category = optional_field(value, "category")) {
-        facility.category = string(*category);
-      }
-      if (const auto* entrances = optional_field(value, "entrances")) {
-        if (array(*entrances).size() > 100) {
-          throw std::invalid_argument("too many entrances for one facility");
-        }
-        for (const auto& entry : array(*entrances)) {
-          FacilityEntrance entrance;
-          entrance.id = string(field(entry, "id"));
-          entrance.access_edge_id = string(field(entry, "accessEdgeId"));
-          entrance.street_access_point =
-              path_point(field(entry, "streetAccessPointMeters"));
-          if (const auto* path = optional_field(entry, "accessPathMeters")) {
-            for (const auto& coordinate : array(*path)) {
-              entrance.access_path.push_back(path_point(coordinate));
-            }
-          }
-          facility.entrances.push_back(std::move(entrance));
-        }
-      } else {
-        facility.access_edge_id = string(field(value, "accessEdgeId"));
-        facility.access_point = path_point(field(value, "accessPointMeters"));
-      }
-      result.facilities.push_back(std::move(facility));
+      result.facilities.push_back(parse_facility(value));
     }
   }
   if (const auto* categories = optional_field(root, "serviceCategories")) {
@@ -519,6 +525,38 @@ AnalysisRequest parse_request_parameters(const JsonValue& root) {
     result.display_grid_step_meters = number(*value);
   }
   return result;
+}
+
+bool is_route_request(const JsonValue& root) {
+  const auto* type = optional_field(root, "requestType");
+  if (!type) return false;
+  const auto name = string(*type);
+  if (name == "route") return true;
+  if (name == "analysis") return false;
+  throw std::invalid_argument("requestType must be analysis or route");
+}
+
+RouteRequest parse_route_fields(const JsonValue& root) {
+  for (const char* key : {"thresholdSeconds", "facilities", "serviceCategories",
+      "localExperiment", "routeFacilityId", "routeOnly", "facilitiesOnly",
+      "displayBufferMeters", "displayAreaRadiusMeters",
+      "displayMinHoleAreaSquareMeters", "displayGridStepMeters"}) {
+    if (optional_field(root, key))
+      throw std::invalid_argument(std::string("route request must not contain ") + key);
+  }
+  RouteRequest request;
+  request.origin = point(field(root, "originMeters"));
+  if (const auto* value = optional_field(root, "originEdgeId")) {
+    if (value->type != JsonValue::Type::null_value) request.origin_edge_id = string(*value);
+  }
+  request.walking_speed_meters_per_second = number(field(root, "walkingSpeedMetersPerSecond"));
+  request.crossing_wait_seconds = number(field(root, "crossingWaitSeconds"));
+  if (const auto* value = optional_field(root, "maxOriginSnapMeters"))
+    request.max_origin_snap_meters = number(*value);
+  if (const auto* value = optional_field(root, "allowOffNetworkOrigin"))
+    request.allow_off_network_origin = boolean(*value);
+  request.destination = parse_facility(field(root, "destination"));
+  return request;
 }
 
 AnalysisRequest parse_request_fields(const JsonValue& root) {
@@ -629,7 +667,8 @@ void reject_snapshot_request_fields(const JsonValue& root) {
       "maxOriginSnapMeters", "allowOffNetworkOrigin", "displayBufferMeters",
       "displayAreaRadiusMeters", "displayMinHoleAreaSquareMeters",
       "displayGridStepMeters", "facilities", "serviceCategories",
-      "localExperiment", "routeFacilityId", "routeOnly", "facilitiesOnly"}) {
+      "localExperiment", "routeFacilityId", "routeOnly", "facilitiesOnly",
+      "requestType", "destination"}) {
     if (optional_field(root, key)) {
       throw std::invalid_argument(std::string("graph snapshot must not contain request field: ") + key);
     }
@@ -641,6 +680,14 @@ void reject_snapshot_request_fields(const JsonValue& root) {
 EngineInput parse_engine_input(std::string_view input) {
   const JsonValue root = parse_root(input);
   EngineInput result;
+  if (is_route_request(root)) {
+    result.route_request = parse_route_fields(root);
+    result.graph = parse_graph_fields(root);
+    validate_graph(result);
+    return result;
+  }
+  if (optional_field(root, "destination"))
+    throw std::invalid_argument("destination requires requestType route");
   result.request = parse_request_parameters(root);
   return finish_complete_input(root, std::move(result));
 }
@@ -650,7 +697,23 @@ AnalysisRequest parse_analysis_request(std::string_view input) {
   if (optional_field(root, "nodes") || optional_field(root, "edges")) {
     throw std::invalid_argument("analysis request must not contain nodes or edges");
   }
+  if (is_route_request(root) || optional_field(root, "destination"))
+    throw std::invalid_argument("expected an analysis request");
   return parse_request_fields(root);
+}
+
+EngineInput parse_engine_request(std::string_view input) {
+  const JsonValue root = parse_root(input);
+  if (optional_field(root, "nodes") || optional_field(root, "edges"))
+    throw std::invalid_argument("snapshot request must not contain nodes or edges");
+  EngineInput result;
+  if (is_route_request(root)) result.route_request = parse_route_fields(root);
+  else {
+    if (optional_field(root, "destination"))
+      throw std::invalid_argument("destination requires requestType route");
+    result.request = parse_request_fields(root);
+  }
+  return result;
 }
 
 ParsedGraphSnapshot parse_graph_snapshot(std::string_view input) {

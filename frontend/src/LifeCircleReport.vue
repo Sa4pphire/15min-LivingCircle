@@ -4,6 +4,7 @@ import { fitLocalPoints, geometryToSvgPath } from './mapGeometry.js';
 import { createLocalBd09Alignment } from './mapAsset.js';
 import { lifeCategories, geometryAreaMeters, nearbyPlaces, placeWalkingSeconds,
   resultMeterGeometry, serviceReminder, simplePlaceStatus } from './lifeCircleSummary.js';
+import PoiIcon from './PoiIcon.vue';
 import './lifeCircleReport.css';
 
 const props = defineProps({ region: { type: Object, required: true }, mode: { type: String, required: true },
@@ -139,7 +140,7 @@ onUnmounted(() => cancelAnimationFrame(countFrame));
                 <ul v-if="filtered.length" class="lcr-place-list">
                   <li v-for="poi in filtered.slice(0, limit)" :key="poi.id">
                     <button type="button" :aria-pressed="selectedId === poi.id" :aria-label="`查看${poi.name || '这个地点'}的详情`" @click="select(poi)">
-                      <span class="lcr-place-glyph" :style="{ '--category-color': lifeCategories.find(item => item.id === poi.category)?.color }">{{ lifeCategories.find(item => item.id === poi.category)?.glyph }}</span>
+                      <span class="lcr-place-icon" :style="{ '--category-color': lifeCategories.find(item => item.id === poi.category)?.color }"><PoiIcon :category="poi.category" /></span>
                       <span class="lcr-place-name"><strong>{{ poi.name || '未命名地点' }}</strong><small>{{ poi.address || '点开看看怎么走' }}</small></span>
                       <span class="lcr-place-time">{{ walkingLabel(poi) }}<span aria-hidden="true">{{ selectedId === poi.id ? '−' : '+' }}</span></span>
                     </button>

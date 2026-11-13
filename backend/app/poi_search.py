@@ -11,6 +11,7 @@ import math
 import sqlite3
 
 from .baidu.errors import BaiduApiError, BaiduAuthError, BaiduQuotaError
+from .cache import ProviderCacheUnavailable, cache_backend_name
 
 
 METERS_PER_DEGREE = 111_320.0
@@ -105,6 +106,8 @@ async def search_tiles(client, registry, center, radius, config, *, bounds=None,
             for number in range(pages):
                 try:
                     page = await read(query, number, True)
+                except ProviderCacheUnavailable:
+                    raise
                 except (BaiduApiError, OSError, TimeoutError, sqlite3.Error):
                     continue
                 if page is not None:
@@ -125,9 +128,11 @@ async def search_tiles(client, registry, center, radius, config, *, bounds=None,
     stale_started = client.cache_stats["stalePages"]
     client.limit_requests(max(0, config.poi_max_requests))
     failure_kinds = set()
+    cache_failed = False
 
     async def worker():
-        while queue:
+        nonlocal cache_failed
+        while queue and not cache_failed:
             if client.cache_stats["apiRequests"] - http_started >= config.poi_max_requests:
                 break
             query = queue.popleft()
@@ -136,6 +141,9 @@ async def search_tiles(client, registry, center, radius, config, *, bounds=None,
                 continue
             try:
                 query["data"][number] = await read(query, number)
+            except ProviderCacheUnavailable:
+                cache_failed = True
+                raise
             except (BaiduApiError, OSError, TimeoutError, sqlite3.Error) as exc:
                 query["error"] = str(exc)
                 if isinstance(exc, BaiduQuotaError):
@@ -160,6 +168,10 @@ async def search_tiles(client, registry, center, radius, config, *, bounds=None,
                 task.cancel()
         completed = await asyncio.gather(*tasks, return_exceptions=True)
         client.limit_requests(None)
+
+    for outcome in completed:
+        if isinstance(outcome, ProviderCacheUnavailable):
+            raise outcome
 
     outcomes = []
     for key in order:
@@ -216,7 +228,7 @@ async def search_tiles(client, registry, center, radius, config, *, bounds=None,
         "requestBudgetReached": (client.cache_stats["apiRequests"] - http_started >= config.poi_max_requests
                                  and any(next_missing(query) is not None for query in queries)),
         "plannedQueries": len(queries), "completedQueries": sum(o["completedQueries"] for o in outcomes),
-        "cachedSeedCount": len(seed_records), "cacheBackend": "shared_baidu_json", "cacheFirst": not refresh,
+        "cachedSeedCount": len(seed_records), "cacheBackend": getattr(client, 'cache_backend', cache_backend_name()), "cacheFirst": not refresh,
         "cacheTtlHours": config.poi_cache_ttl_hours, "emptyCacheTtlHours": config.poi_empty_cache_ttl_hours,
         "cacheOnly": cache_only, "refreshRequired": cache_only and (partial or unavailable),
         "oldestFetchedAt": min(client.cache_fetched_times) if client.cache_fetched_times else None,

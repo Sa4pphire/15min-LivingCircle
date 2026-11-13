@@ -3,17 +3,17 @@
 All output is BD-09. Distances are straight-line metres, not walking times.
 An incomplete query can only produce an explicitly requested estimate.
 """
-import json
+import asyncio
 import math
 
 from shapely.geometry import mapping, shape
 from shapely.ops import transform
 
 from .blind_zone_coverage import build_blind_zone_coverage, local_geometry_to_bd09
-from .local_alignment import load_grid_frame
+from .local_alignment import grid_frame_from_asset
 from .poi import POI_CATEGORIES
 from .poi_search import search_tiles
-from .region_package import load_region_by_id
+from .region_access import resolve_region, asset_document
 from .sampled_geometry import METERS_PER_DEGREE
 from .schemas import CenterPoint
 from .settings import settings
@@ -30,12 +30,15 @@ def analysis_geometry_bd09(report):
         return geometry
     if coord != 'wgs84ll':
         raise ValueError('当前结果的坐标系不可用于服务覆盖分析')
-    region = load_region_by_id(report.get('metadata', {}).get('regionId') or settings.region_id)
-    origin = region.graph()['originWgs84']
-    path = region.file('alignment')
-    if load_grid_frame({'coordType': 'wgs84ll', 'originWgs84': origin}, path) is None:
+    meta = report.get('metadata', {})
+    region = resolve_region(meta.get('regionId') or settings.region_id,
+                            meta.get('packageVersionId') or report.get('packageVersionId'))
+    graph = region.graph_store.header if region.storage_backend == 'mysql' else region.graph_header()
+    origin = graph['originWgs84']
+    asset = asset_document(region, 'alignment')
+    if grid_frame_from_asset({'coordType': 'wgs84ll', 'originWgs84': origin}, asset) is None:
         raise ValueError('当前区域缺少经过校验的地图坐标校准数据')
-    grid = json.loads(path.read_text(encoding='utf-8'))['alignment']
+    grid = asset['alignment']
     columns, rows = grid['columns'], grid['rows']
     scale = METERS_PER_DEGREE * math.cos(math.radians(origin['lat']))
 
@@ -56,7 +59,7 @@ def analysis_geometry_bd09(report):
 
 
 async def collect_service_coverage(client, report, *, online=False):
-    geometry = analysis_geometry_bd09(report)
+    geometry = await asyncio.to_thread(analysis_geometry_bd09, report)
     area = shape(geometry)
     if area.is_empty or area.geom_type not in ('Polygon', 'MultiPolygon'):
         raise ValueError('请先生成有效的等时圈')

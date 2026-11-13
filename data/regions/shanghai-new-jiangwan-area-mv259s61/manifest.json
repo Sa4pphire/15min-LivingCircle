@@ -1,0 +1,50 @@
+{
+  "packageSchemaVersion": 1,
+  "id": "shanghai-new-jiangwan-area-mv259s61",
+  "name": "新江湾城路网演示区子区域1",
+  "version": "0.1.0",
+  "synthetic": true,
+  "selectionSource": "network-path-extent",
+  "coordinateSystem": {
+    "engine": "local-meters-east-north",
+    "display": "local-meters-east-south",
+    "geographic": "wgs84ll"
+  },
+  "facilityData": {
+    "annotatedCount": 0,
+    "candidatePois": "bundled-snapshot",
+    "candidateCount": 141,
+    "inventoryVerified": false,
+    "accessVerified": false
+  },
+  "source": {
+    "provider": "OpenStreetMap contributors",
+    "license": "ODbL 1.0",
+    "url": "https://www.openstreetmap.org/copyright"
+  },
+  "coverageNotice": "路网外接范围仅表示现有数据范围；边缘可达结果可能被数据截断。",
+  "status": "ready",
+  "authoringMode": "engine-snapshot",
+  "parentRegion": {
+    "regionId": "shanghai-new-jiangwan",
+    "networkRevision": "4fea99f0438c662cca16914f8a8a2f9bb531e95067567214ef1a338ea35d2199",
+    "createdAt": "2026-10-10T08:40:55.004826+00:00",
+    "includesEditorSnapshot": true
+  },
+  "files": {
+    "network": "network.json",
+    "context": "context.json",
+    "alignment": "alignment.bd09.json",
+    "sourceGraph": "source/engine-base.json",
+    "annotations": "source/annotations.json",
+    "pois": "pois.json"
+  },
+  "sha256": {
+    "network": "e54d2b45ee738a3820ac8e08ff8568498a52e6c2225db09b63f41b5e8397aa63",
+    "context": "c226a8f3d1f4614cb4cd8b3f9750c4b609c0c318b237e0338a93dff7dd9ea03d",
+    "alignment": "f8f4f5a428587d2952fb9f00774a48696986dc88c27a2dec71ccb7d382d586e7",
+    "sourceGraph": "e54d2b45ee738a3820ac8e08ff8568498a52e6c2225db09b63f41b5e8397aa63",
+    "annotations": "5b84fcff85a05ffc95bb5a5cff4062262c57c739997721d9eeae8b3c749d42a9",
+    "pois": "225b7481b86f076defbe515b8704e1173d1b7a8fbeddd86d85a38b521e47386b"
+  }
+}

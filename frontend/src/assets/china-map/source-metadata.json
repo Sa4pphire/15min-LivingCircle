@@ -1,0 +1,178 @@
+{
+  "sourceCommit": "18b361adfcafda1bd182e9a5168f5e917e1bd6b7",
+  "release": "5.4.3",
+  "sourceUrl": "https://raw.githubusercontent.com/apache/echarts/18b361adfcafda1bd182e9a5168f5e917e1bd6b7/test/data/map/json/china.json",
+  "sourceSha256": "d392f651a48e6213c9bfc83f406711069de296c17f426cffc0ad1148078ee226",
+  "retrievedAtUtc": "2026-11-06T02:50:26.712899+00:00",
+  "sourceFeatureCount": 34,
+  "sourcePolygonCount": 177,
+  "outputPolygonCount": 177,
+  "sourceBounds": [
+    73.5029296875,
+    18.14453125,
+    135.0927734375,
+    53.564453125
+  ],
+  "projection": {
+    "viewBox": "0 0 1000 760",
+    "bbox": [
+      73,
+      18,
+      136,
+      54
+    ],
+    "referenceLatitudeDegrees": 35,
+    "scale": 17.439636982306514,
+    "top": 66.08653431848273,
+    "shanghaiWgs84": [
+      121.505,
+      31.333
+    ],
+    "shanghaiSvg": [
+      742.9285714285713,
+      461.3907857964245
+    ]
+  },
+  "sourcePointCount": 16173,
+  "features": [
+    {
+      "name": "台湾",
+      "polygonCount": 8
+    },
+    {
+      "name": "河北",
+      "polygonCount": 3
+    },
+    {
+      "name": "山西",
+      "polygonCount": 1
+    },
+    {
+      "name": "内蒙古",
+      "polygonCount": 1
+    },
+    {
+      "name": "辽宁",
+      "polygonCount": 16
+    },
+    {
+      "name": "吉林",
+      "polygonCount": 1
+    },
+    {
+      "name": "黑龙江",
+      "polygonCount": 1
+    },
+    {
+      "name": "江苏",
+      "polygonCount": 1
+    },
+    {
+      "name": "浙江",
+      "polygonCount": 45
+    },
+    {
+      "name": "安徽",
+      "polygonCount": 3
+    },
+    {
+      "name": "福建",
+      "polygonCount": 18
+    },
+    {
+      "name": "江西",
+      "polygonCount": 1
+    },
+    {
+      "name": "山东",
+      "polygonCount": 13
+    },
+    {
+      "name": "河南",
+      "polygonCount": 1
+    },
+    {
+      "name": "湖北",
+      "polygonCount": 3
+    },
+    {
+      "name": "湖南",
+      "polygonCount": 3
+    },
+    {
+      "name": "广东",
+      "polygonCount": 24
+    },
+    {
+      "name": "广西",
+      "polygonCount": 2
+    },
+    {
+      "name": "海南",
+      "polygonCount": 1
+    },
+    {
+      "name": "四川",
+      "polygonCount": 2
+    },
+    {
+      "name": "贵州",
+      "polygonCount": 3
+    },
+    {
+      "name": "云南",
+      "polygonCount": 1
+    },
+    {
+      "name": "西藏",
+      "polygonCount": 1
+    },
+    {
+      "name": "陕西",
+      "polygonCount": 1
+    },
+    {
+      "name": "甘肃",
+      "polygonCount": 2
+    },
+    {
+      "name": "青海",
+      "polygonCount": 2
+    },
+    {
+      "name": "宁夏",
+      "polygonCount": 2
+    },
+    {
+      "name": "新疆",
+      "polygonCount": 1
+    },
+    {
+      "name": "北京",
+      "polygonCount": 1
+    },
+    {
+      "name": "天津",
+      "polygonCount": 1
+    },
+    {
+      "name": "上海",
+      "polygonCount": 6
+    },
+    {
+      "name": "重庆",
+      "polygonCount": 2
+    },
+    {
+      "name": "香港",
+      "polygonCount": 5
+    },
+    {
+      "name": "澳门",
+      "polygonCount": 1
+    }
+  ],
+  "geometryModification": "none: no union, repair, simplification or island filtering",
+  "svgCoordinateDecimalPlaces": 3,
+  "coordinateContract": "geographic lng/lat; no datum conversion; source datum retained by caller; overview only"
+}

@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from .network import (UnsupportedAreaError, _to_map_coordinate, _valid_xy,
-                      load_engine_request)
+                      load_engine_request, prepare_engine_request)
 from .schemas import CenterPoint
 from .settings import settings
+from .graph_limits import ENGINE_GRAPH_LIMITS
 
 
 LOCAL_THRESHOLD_SECONDS = 180
@@ -27,11 +28,23 @@ def load_local_experiment_request(
     center: CenterPoint,
     origin_edge_id: str | None = None,
     network_path: Path | None = None,
+    *, region=None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build a 180-second engine request; never use the normal 900-second loader as-is."""
     path = network_path if network_path is not None else settings.local_experiment_network_path
-    payload, metadata = load_engine_request(
-        center, origin_edge_id, network_path=path, allow_local_experiment=True)
+    if region is None:
+        payload, metadata = load_engine_request(
+            center, origin_edge_id, network_path=path, allow_local_experiment=True)
+    else:
+        store = region.graph_store
+        graph, stats = store.load_all(limits=ENGINE_GRAPH_LIMITS)
+        payload, metadata = prepare_engine_request(center, graph, region.source_label, origin_edge_id,
+            allow_local_experiment=True, source_info={'boundsMeters': store.bounds_meters,
+                'revision': store.revision, 'nodeCount': store.node_count, 'edgeCount': store.edge_count})
+        metadata.update({'packageVersionId': region.storage_version, 'regionId': region.manifest['id'],
+                         'readModelVersion': region.read_model_version, 'storageBackend': 'mysql',
+                         'graphReadStages': [{**stats, 'reason': 'local_experiment'}],
+                         '_regionReadContext': region, '_spatialGraphComplete': True})
     try:
         if "localExperiment" in metadata:
             experiment = metadata["localExperiment"]

@@ -34,7 +34,8 @@ void append_coverage_results(
             sources.emplace_back(binding.node, binding.extra_seconds);
           }
         }
-        const std::vector<double> service_times = shortest_times(adjacency, sources, control);
+        const std::vector<double> service_times = shortest_times(
+            adjacency, sources, control, nullptr, nullptr, request.threshold_seconds);
         for (const InternalEdge& edge : edges) {
           control.Poll();
           if (edge.kind != EdgeKind::walkway) continue;
@@ -73,7 +74,8 @@ void append_coverage_results(
       result.warnings.push_back("LOCAL_REACHABILITY_MAY_BE_TRUNCATED");
     }
     const std::vector<double> boundary_times =
-        shortest_times(adjacency, boundary_sources, control);
+        shortest_times(adjacency, boundary_sources, control,
+                       nullptr, nullptr, request.threshold_seconds);
     const bool topology_verified =
         request.local_experiment->topology_status == "verified";
     if (!topology_verified) {
@@ -99,7 +101,8 @@ void append_coverage_results(
           sources.emplace_back(binding.node, binding.extra_seconds);
         }
       }
-      const std::vector<double> service_times = shortest_times(adjacency, sources, control);
+      const std::vector<double> service_times = shortest_times(
+          adjacency, sources, control, nullptr, nullptr, request.threshold_seconds);
       for (const InternalEdge& edge : edges) {
         control.Poll();
         if (edge.kind != EdgeKind::walkway) continue;

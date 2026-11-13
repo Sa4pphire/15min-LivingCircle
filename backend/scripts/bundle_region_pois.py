@@ -15,6 +15,8 @@ from app.settings import settings
 
 
 def bundle_region(region, cache_dir):
+    if region.storage_backend != 'file' or region.is_chunked:
+        raise ValueError('发布快照只读，请在原始 v1 制作包中更新 POI 后重新导出新版本')
     document = collect_cached_pois(region, Path(cache_dir))
     data = (json.dumps(document, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
     manifest = deepcopy(region.manifest)

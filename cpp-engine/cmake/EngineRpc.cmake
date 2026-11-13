@@ -4,7 +4,12 @@ endif()
 
 # Require installed packages and their matching code generators. The default
 # CLI build does not discover, download or depend on gRPC or Protobuf.
-find_package(Protobuf CONFIG REQUIRED)
+find_package(Protobuf CONFIG QUIET)
+if(NOT Protobuf_FOUND)
+  # Distribution packages may provide libraries/protoc without a config file.
+  # CMake's module supplies the same imported targets checked below.
+  find_package(Protobuf MODULE REQUIRED)
+endif()
 find_package(gRPC CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 foreach(rpc_dependency IN ITEMS

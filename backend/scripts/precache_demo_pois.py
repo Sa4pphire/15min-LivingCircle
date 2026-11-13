@@ -17,6 +17,7 @@ from app.network import _to_map_coordinate
 from app.poi_search import plan_tiles
 from app.schemas import CenterPoint
 from app.settings import settings
+from app.region_package import load_region
 
 
 def main():
@@ -27,7 +28,9 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.max_requests <= 96 or not 0 < args.budget_seconds <= 60:
         parser.error("requests must be 1..96; budget must be >0 and <=60 seconds")
-    graph = json.loads(settings.synthetic_network_path.read_text(encoding="utf-8"))
+    if settings.region_storage_backend != 'file':
+        parser.error('此工具准备文件区域包的缓存，请使用文件模式制作数据后再导入数据库')
+    graph = load_region(verify_chunks=False).graph_header()
     origin = graph["originWgs84"]
     bounds = graph["supportedCenterBoundsMeters"]
     # 900*1.3 is the maximum straight-line reach, including origin access;

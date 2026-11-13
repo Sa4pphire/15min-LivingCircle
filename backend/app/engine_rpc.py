@@ -10,12 +10,11 @@ from .engine_cleanup import finish_cleanup
 from .engine_errors import EngineBusy, EngineError
 from .engine_protocol import (
     decode_engine_result, encode_analysis_request, encode_engine_input,
-    is_graph_snapshot_id,
+    is_graph_snapshot_id, MAX_JSON_INPUT_BYTES,
 )
 from .schemas import EngineHealth
 
 
-MAX_JSON_INPUT_BYTES = 20_000_000
 MAX_SEND_MESSAGE_BYTES = 20 * 1024 * 1024
 MAX_RECEIVE_MESSAGE_BYTES = 64 * 1024 * 1024
 COMPUTE_DEADLINE_SECONDS = 25

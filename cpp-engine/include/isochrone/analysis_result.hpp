@@ -39,16 +39,21 @@ struct RouteSegment {
   double travel_time_seconds{};
 };
 
-struct FacilityRoute {
+// Geometric route data shared by independent navigation and analysis output.
+struct RoutePath {
   std::string facility_id;
   std::optional<std::string> entrance_id;
   bool connected{};
-  bool within_threshold{};
   std::optional<double> travel_time_seconds;
   double length_meters{};
   double crossing_wait_seconds{};
   std::vector<Point> path;
   std::vector<RouteSegment> segments;
+  std::string algorithm{"dijkstra"};
+};
+
+struct FacilityRoute : RoutePath {
+  bool within_threshold{};
 };
 
 struct GrayZone {

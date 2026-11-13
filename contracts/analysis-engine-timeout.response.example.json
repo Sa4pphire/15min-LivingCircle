@@ -1,0 +1,14 @@
+{
+  "analysisId": "example-engine-timeout",
+  "status": "failed",
+  "progress": {
+    "stage": "failed",
+    "percent": 100
+  },
+  "result": null,
+  "error": "C++ 引擎计算超时",
+  "errorCode": "ENGINE_TIMEOUT",
+  "resultRevision": 0,
+  "poiStatus": "not_requested",
+  "timingsMs": {}
+}

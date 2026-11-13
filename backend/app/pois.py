@@ -11,13 +11,13 @@ import sqlite3
 from .baidu.client import BaiduClient
 from .baidu.errors import BaiduApiError
 from .network import METERS_PER_DEGREE, _contains_point, _to_map_coordinate
-from .cache import SharedBaiduCache
+from .cache import create_shared_baidu_cache, ProviderCacheUnavailable
 from .schemas import CenterPoint
 from .settings import settings
 from .poi_search import search_tiles
 from .local_alignment import load_grid_frame
 from .walking_types import is_walkway, is_shared_walkway, is_separated_walkway
-from .poi_categories import CATEGORIES
+from .poi_categories import CATEGORIES, poi_rank
 from .region_pois import search_region_pois
 
 
@@ -35,17 +35,18 @@ def _grid_query(center: CenterPoint, radius: int):
 
 
 class PoiService:
-    def __init__(self, *, client=None, cache=None, region=None, fixed_context=None):
+    def __init__(self, *, client=None, cache=None, region=None, fixed_context=None, region_context=None):
         self.region = region
         self.fixed_context = fixed_context
+        self.region_context = region_context
         self._cache = cache
         self._cache_enabled = False
         self.client = client or BaiduClient()
         self.stats = self.client.cache_stats
 
-    def _enable_cache(self):
+    async def _enable_cache(self):
         if not self._cache_enabled:
-            shared_cache = self._cache or SharedBaiduCache(
+            shared_cache = self._cache or await asyncio.to_thread(create_shared_baidu_cache,
                 settings.analysis_cache_dir, settings.poi_cache_path,
                 settings.poi_cache_ttl_hours * 3600, settings.poi_cache_stale_hours * 3600)
             self.client.enable_cache(shared_cache)
@@ -53,15 +54,16 @@ class PoiService:
 
     async def search(self, center: CenterPoint, radius: int, category_ids, *, refresh=False, bounds=None,
                      cache_only=False):
-        if self.fixed_context is not None and not refresh:
-            bundled = self.fixed_context.search_pois(center, radius, category_ids, bounds=bounds)
+        snapshot_context = self.fixed_context if self.fixed_context is not None else self.region_context
+        if snapshot_context is not None and not refresh:
+            bundled = await asyncio.to_thread(snapshot_context.search_pois, center, radius, category_ids, bounds=bounds)
             if bundled is not None:
                 return bundled
         elif self.region is not None and not refresh:
-            bundled = search_region_pois(self.region, center, radius, category_ids, bounds=bounds)
+            bundled = await asyncio.to_thread(search_region_pois, self.region, center, radius, category_ids, bounds=bounds)
             if bundled is not None:
                 return bundled
-        self._enable_cache()
+        await self._enable_cache()
         before = dict(self.stats)
         query_center, query_radius = _grid_query(center, radius)
         order = list(dict.fromkeys(category_ids))
@@ -76,6 +78,8 @@ class PoiService:
                         page = await self.client.search_poi_page(
                             CATEGORIES[key]["query"], query_center, query_radius,
                             page_num=number, coord_type=center.coordType, cache_only=True)
+                    except ProviderCacheUnavailable:
+                        raise
                     except (BaiduApiError, OSError, TimeoutError, sqlite3.Error):
                         continue
                     if page is not None:
@@ -86,6 +90,8 @@ class PoiService:
         records, info = await search_tiles(self.client, {key: CATEGORIES[key] for key in order},
                                           center, radius, settings, bounds=bounds, refresh=refresh,
                                           seed_records=list(seeds.values()), cache_only=cache_only)
+        for record in records:
+            record['rank'] = poi_rank(record)
         info.update({key: value - before[key] for key, value in self.stats.items()})
         return records, info
 
@@ -97,16 +103,19 @@ class PoiService:
         """
         coord_type = metadata["coordType"]
         origin = metadata["originWgs84" if coord_type == "wgs84ll" else "originBd09"]
-        if self.fixed_context is not None:
+        snapshot_context = self.fixed_context if self.fixed_context is not None else self.region_context
+        if snapshot_context is not None:
             # A fixed request never consults an authoring package's current
             # calibration. Missing grid data uses only this fixed origin below.
-            grid_frame = self.fixed_context.poi_frame()
+            grid_frame = await asyncio.to_thread(snapshot_context.poi_frame)
         else:
             alignment_path = settings.poi_map_asset_path
             if metadata.get('regionId'):
-                from .region_package import load_region_by_id
-                alignment_path = load_region_by_id(metadata['regionId']).file('alignment')
-            grid_frame = load_grid_frame(metadata, alignment_path)
+                from .region_access import resolve_region, region_frame
+                region = self.region or await asyncio.to_thread(resolve_region, metadata['regionId'], metadata.get('packageVersionId'))
+                grid_frame = await asyncio.to_thread(region_frame, region, metadata)
+            else:
+                grid_frame = await asyncio.to_thread(load_grid_frame, metadata, alignment_path)
         if grid_frame is not None:
             return grid_frame
         if coord_type == "bd09ll":
@@ -115,7 +124,7 @@ class PoiService:
                         (point[1] - origin["lat"]) * METERS_PER_DEGREE]
             return project, "native_bd09_local_meters"
         anchors = [_to_map_coordinate(point, origin) for point in ([0, 0], [1000, 0], [0, 1000])]
-        self._enable_cache()
+        await self._enable_cache()
         converted = await self.client.convert_coordinates([tuple(point) for point in anchors], "wgs84ll",
                                                          cache_only=cache_only)
         a, east, north = converted
@@ -187,6 +196,8 @@ async def enrich_engine_pois(payload: dict, metadata: dict, center: CenterPoint,
         fixed_context = metadata.get('_fixedGraphContext')
         if fixed_context is not None:
             service = PoiService(fixed_context=fixed_context)
+        elif metadata.get('_regionReadContext') is not None:
+            service = PoiService(region_context=metadata['_regionReadContext'])
         else:
             from .region_package import load_region_by_id
             region = load_region_by_id(metadata['regionId']) if metadata.get('regionId') else None
@@ -285,6 +296,7 @@ def add_poi_result(report: dict, engine_result: dict, metadata: dict):
         features.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [record["lng"], record["lat"]]},
                          "properties": {"id": record["uid"], "name": record["name"], "address": record["address"],
                                         "category": record["category"], "categories": record["categories"],
+                                        "rank": poi_rank(record),
                                         "matchedKeywords": record.get("matchedKeywords", []),
                                         "tag": record.get("tag", ""),
                                         "categoryLabel": CATEGORIES[record["category"]]["label"],

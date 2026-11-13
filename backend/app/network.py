@@ -104,7 +104,25 @@ def load_engine_request(center: CenterPoint, origin_edge_id: str | None = None,
     if not path.is_file():
         raise UnsupportedAreaError("演示区域尚未提供经核实的步行路网")
     try:
-        network = normalize_graph(json.loads(path.read_text(encoding="utf-8")))
+        network = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise UnsupportedAreaError(f"步行路网文件无效：{exc}") from exc
+    return prepare_engine_request(center, network, path, origin_edge_id,
+                                  allow_local_experiment=allow_local_experiment)
+
+
+def prepare_engine_request(center: CenterPoint, network: dict, path: Path | str,
+                           origin_edge_id: str | None = None, *,
+                           allow_local_experiment: bool = False,
+                           source_info: dict | None = None
+                           ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate a request-owned graph, optionally loaded from immutable chunks.
+
+    source_info describes the whole source version, not the query window. No
+    authoring-file reads are needed when its revision/bounds/counts are supplied.
+    """
+    try:
+        network = normalize_graph(network)
         if "localExperiment" in network and not allow_local_experiment:
             raise ValueError("局部实验路网只能通过独立 local-experiments 入口加载")
         if network["schemaVersion"] != 2:
@@ -121,7 +139,9 @@ def load_engine_request(center: CenterPoint, origin_edge_id: str | None = None,
                     not math.isfinite(origin[key]) for key in ("lng", "lat"))):
             raise ValueError(f"invalid {origin_key}")
         bounds = network["supportedCenterBoundsMeters"]
-        if network.get("selectionSource") == "network-path-extent":
+        if source_info is not None:
+            bounds = source_info['boundsMeters']
+        elif network.get("selectionSource") == "network-path-extent":
             from .region_package import network_bounds
             bounds = network_bounds(network)
         x_meters, y_meters = _local_point(center, origin)
@@ -218,9 +238,9 @@ def load_engine_request(center: CenterPoint, origin_edge_id: str | None = None,
         "networkSource": "synthetic" if network.get("synthetic") else "manual",
         "facilities": facilities,
         "serviceCategories": categories,
-        "networkFile": path.name,
-        "networkNodeCount": len(network["nodes"]),
-        "networkEdgeCount": len(network["edges"]),
+        "networkFile": Path(path).name,
+        "networkNodeCount": source_info['nodeCount'] if source_info is not None else len(network["nodes"]),
+        "networkEdgeCount": source_info['edgeCount'] if source_info is not None else len(network["edges"]),
         "displayGridStepMeters": payload["displayGridStepMeters"],
         "displayGeometryParameters": {
             key: payload[key] for key in (
@@ -232,7 +252,8 @@ def load_engine_request(center: CenterPoint, origin_edge_id: str | None = None,
     if network.get("selectionSource") == "network-path-extent":
         from .region_package import sha256
         metadata.update({"regionId": network.get("regionId", settings.region_id),
-                         "networkRevision": sha256(path), "coverageBoundsMeters": bounds,
+                         "networkRevision": source_info['revision'] if source_info is not None else sha256(path),
+                         "coverageBoundsMeters": bounds,
                          "coverageStatus": "bounded-model"})
     if "localExperiment" in network:
         metadata["localExperiment"] = network["localExperiment"]

@@ -1,20 +1,14 @@
-"""MySQL is authoritative; each app lifetime reads one fixed package release set.
-
-Materialized JSON files are a disposable adapter for existing graph, calibration
-and asset readers. They are never edited or used as an offline startup fallback.
-"""
-from dataclasses import replace
+"""Pin a lightweight release set; read graph chunks/assets from MySQL on demand."""
 import json
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
 
 from .region_package import RegionPackage, load_region
 from .settings import settings
 
 
-_directory: TemporaryDirectory | None = None
-_regions: dict[str, RegionPackage] | None = None
+_repository = None
+_regions: dict | None = None
 
 
 def write_package(directory: Path, manifest_bytes: bytes,
@@ -52,7 +46,7 @@ def write_package(directory: Path, manifest_bytes: bytes,
 
 def initialize_region_storage() -> None:
     """Called once before accepting requests; SQL and disk I/O run in a worker."""
-    global _directory, _regions
+    global _repository, _regions
     if settings.region_storage_backend == 'file':
         return
     from .mysql_regions import MySQLRegionRepository
@@ -60,34 +54,29 @@ def initialize_region_storage() -> None:
     releases = repository.list_published()
     if not any(entry['region_id'] == settings.region_id for entry in releases):
         raise ValueError('MySQL 中尚未发布默认区域，请先导入并发布 REGION_ID')
-    if _directory is not None:
+    if _regions is not None:
         raise RuntimeError('区域快照已经初始化')
-    owner = TemporaryDirectory(prefix='livingcircle-regions-')
     regions = {}
-    try:
-        for entry in releases:
-            identity, version = entry['region_id'], entry['version_id']
-            if (not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', identity) or
-                    not re.fullmatch(r'[a-f0-9]{64}', version)):
-                raise ValueError('数据库区域版本标识无效')
-            manifest, files = repository.load_version(identity, version)
-            region = write_package(Path(owner.name) / identity, manifest, files)
-            if region.manifest['id'] != identity:
-                raise ValueError('数据库区域标识与清单不一致')
-            regions[identity] = replace(region, storage_backend='mysql', storage_version=version)
-        # Publish only after every selected package has loaded successfully.
-        _directory, _regions = owner, regions
-    except BaseException:
-        owner.cleanup()
-        raise
+    for entry in releases:
+        identity, version = entry['region_id'], entry['version_id']
+        if (not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', identity) or
+                not re.fullmatch(r'[a-f0-9]{64}', version)):
+            raise ValueError('数据库区域版本标识无效')
+        regions[identity] = repository.open_version(identity, version)
+    # Publish only after all lightweight headers have been checked.
+    _repository, _regions = repository, regions
 
 
-def stored_region(identity: str) -> RegionPackage:
+def stored_region(identity: str, version: str | None = None):
     if _regions is None:
         raise RuntimeError('MySQL 区域快照尚未初始化')
     if identity not in _regions:
         raise FileNotFoundError('该区域不在本次服务启动时的已发布列表中')
-    return _regions[identity]
+    selected = _regions[identity]
+    if version is None or version == selected.storage_version:
+        return selected
+    # A page/report can still name an immutable historical ready version.
+    return _repository.open_version(identity, version)
 
 
 def stored_regions() -> tuple[RegionPackage, ...]:
@@ -98,8 +87,5 @@ def stored_regions() -> tuple[RegionPackage, ...]:
 
 def close_region_storage() -> None:
     """Called after admitted calculations and their readers have stopped."""
-    global _directory, _regions
-    owner = _directory
-    _directory, _regions = None, None
-    if owner is not None:
-        owner.cleanup()
+    global _repository, _regions
+    _repository, _regions = None, None

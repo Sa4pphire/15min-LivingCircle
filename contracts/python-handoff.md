@@ -22,6 +22,11 @@ RPC 模式复用一个异步通道，客户端计算许可可配置、默认2，
 可能尚在清理，仍可拒绝下一请求。两侧设为1保留单槽配置；更大数值不自动增加
 Python 分析消费者或改变任务历史／排队语义。数据、Proto、HTTP及错误封套不变。
 
+分析 GET 状态现在提供可选 `errorCode`（供程序分类）和原有 `error`（供人阅读）。
+不要通过文本推断代码，也不要将非零退出一律当作崩溃：有效 v2 错误对象的原生码
+需要保留。202仅表示受理；POST响应丢失时受理结果可能不确定，当前没有幂等提交
+或自动重试。字段与操作边界见 [故障分类与重试说明](../docs/analysis-errors-and-retries.md)。
+
 ## 在线 POI 与共用缓存
 
 合成／局部请求可加 `includePois: true`。Python 通过共享 `BaiduClient → cache.py` 获取学校、医院、超市、公共服务候选，规范化后加入本次 C++ 输入，不改写静态路网。原有协作者 `poi.py.collect_pois` 与演示 `pois.py.PoiService` 共用客户端响应缓存；完全共用四类、500 米网格与分页策略时，请直接用 `PoiService` 或 `POST /api/v1/pois/search`。

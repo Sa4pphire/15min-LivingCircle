@@ -36,6 +36,7 @@ isochrone_target_defaults(isochrone_geometry)
 # The computation library has no JSON, filesystem, gRPC or Protobuf dependency.
 add_library(isochrone_core
   src/engine.cpp
+  src/route.cpp
   src/road_graph.cpp
   src/graph_snapshot.cpp
   src/path_geometry.cpp
