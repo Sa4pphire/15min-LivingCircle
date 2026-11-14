@@ -12,6 +12,11 @@
 
 #include "isochrone/execution_control.hpp"
 #include "isochrone/json_io.hpp"
+#include "isochrone/paged_graph.hpp"
+#if defined(ISOCHRONE_WITH_SQL_ROUTING) && ISOCHRONE_WITH_SQL_ROUTING
+#include "isochrone/paged_engine.hpp"
+#include "isochrone/sql_tile_source.hpp"
+#endif
 #include "rpc_options.hpp"
 
 namespace isochrone::rpc {
@@ -42,9 +47,9 @@ class CallLog {
   }
 
   ::grpc::Status Finish(::grpc::Status status,
-                        const char* business_code = "-") {
+                        std::string business_code = "-") {
     status_ = status.error_code();
-    business_code_ = business_code;
+    business_code_ = std::move(business_code);
     return status;
   }
 
@@ -52,7 +57,7 @@ class CallLog {
   const char* method_;
   SteadyClock::time_point started_{SteadyClock::now()};
   ::grpc::StatusCode status_{::grpc::StatusCode::INTERNAL};
-  const char* business_code_{"-"};
+  std::string business_code_{"-"};
 };
 
 // The permit covers application parsing, CPU work, JSON serialization and
@@ -144,7 +149,7 @@ template <typename Reply>
 
 struct BusinessReply {
   std::string json;
-  const char* code{"-"};
+  std::string code{"-"};
 };
 
 // Both input shapes keep the same parsing/compute/serialization boundaries and
@@ -180,6 +185,9 @@ BusinessReply BuildBusinessReply(const std::string& payload,
     control.Checkpoint();
   } catch (const ExecutionInterrupted&) {
     throw;
+  } catch (const paged::GraphError& error) {
+    reply.code = error.code();
+    reply.json = error_json(reply.code, error.what());
   } catch (const OriginNotOnWalkway& error) {
     reply.code = "ORIGIN_NOT_ON_WALKWAY";
     reply.json = error_json(reply.code, error.what());
@@ -259,8 +267,10 @@ template <typename Reply, typename Work>
 }  // namespace
 
 EngineServiceImpl::EngineServiceImpl(
-    int compute_capacity, std::unique_ptr<const GraphSnapshot> snapshot)
-    : graphs_(std::move(snapshot)), computing_(compute_capacity) {}
+    int compute_capacity, std::unique_ptr<const GraphSnapshot> snapshot,
+    std::shared_ptr<paged::SqlTileSource> sql_source)
+    : graphs_(std::move(snapshot)), sql_source_(std::move(sql_source)),
+      computing_(compute_capacity) {}
 
 void EngineServiceImpl::BeginDrain() noexcept {
   // Retain the snapshot until every borrowing handler has finished.
@@ -295,6 +305,56 @@ void EngineServiceImpl::BeginDrain() noexcept {
             parse_engine_request,
             [&snapshot](const EngineInput& input, const ExecutionControl& execution) {
               return compute(snapshot, input, execution);
+            });
+      });
+}
+
+::grpc::Status EngineServiceImpl::ComputeOnRegion(
+    ::grpc::ServerContext* context,
+    const ::livingcircle::engine::v1::RegionComputeRequest* request,
+    ::livingcircle::engine::v1::RegionComputeReply* response) {
+  return RunComputeCall("ComputeOnRegion", *context, *response, draining_, computing_,
+      [&](const ExecutionControl& control) {
+        response->set_region_id(request->region_id());
+        response->set_version_id(request->version_id());
+        response->set_routing_model_version(request->routing_model_version());
+        return BuildBusinessReply(request->analysis_request_json(), control,
+            parse_engine_request,
+            [&](const EngineInput& input, const ExecutionControl& execution)
+                -> ComputationResult {
+#if defined(ISOCHRONE_WITH_SQL_ROUTING) && ISOCHRONE_WITH_SQL_ROUTING
+              if (!sql_source_) {
+                throw paged::GraphError("ROUTING_MODEL_UNAVAILABLE",
+                                        "SQL routing source is not configured.");
+              }
+              if (request->routing_model_version() != 1) {
+                throw paged::GraphError("ROUTING_MODEL_UNAVAILABLE",
+                                        "Unsupported routing model version.");
+              }
+              auto view = sql_source_->open(
+                  {request->region_id(), request->version_id(),
+                   static_cast<int>(request->routing_model_version())}, {}, execution);
+              auto result = compute_paged(*view, input, execution);
+              const auto stats = view->stats();
+              try {
+                std::osyncstream(std::cerr)
+                    << "routing_pages region_id=" << request->region_id()
+                    << " version_id=" << request->version_id()
+                    << " model_version=" << request->routing_model_version()
+                    << " sql_queries=" << stats.sql_queries
+                    << " page_loads=" << stats.page_loads
+                    << " cache_hits=" << stats.cache_hits
+                    << " read_bytes=" << stats.read_bytes << '\n';
+              } catch (...) {
+                // Diagnostics must not change a completed calculation's result.
+              }
+              return result;
+#else
+              (void)input;
+              (void)execution;
+              throw paged::GraphError("ROUTING_MODEL_UNAVAILABLE",
+                                      "This build has no SQL routing adapter.");
+#endif
             });
       });
 }

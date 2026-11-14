@@ -2,6 +2,9 @@
 #include <signal.h>
 
 #include <chrono>
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -21,12 +24,15 @@
 #if defined(ISOCHRONE_WITH_GRAPH_SNAPSHOT_LOADER) && ISOCHRONE_WITH_GRAPH_SNAPSHOT_LOADER
 #include "isochrone/graph_snapshot_loader.hpp"
 #endif
+#if defined(ISOCHRONE_WITH_SQL_ROUTING) && ISOCHRONE_WITH_SQL_ROUTING
+#include "isochrone/sql_tile_source.hpp"
+#endif
 
 namespace {
 
 void usage() {
   std::cerr << "Usage: isochrone_rpc_server [--port PORT] [--compute-capacity N] "
-               "[--graph-artifact PATH --graph-id sha256:HEX]\n";
+               "[--graph-artifact PATH --graph-id sha256:HEX] [--sql-routing]\n";
 }
 
 struct ServerOptions {
@@ -34,6 +40,7 @@ struct ServerOptions {
   int compute_capacity{isochrone::rpc::kDefaultComputeCapacity};
   std::string graph_artifact;
   std::string graph_id;
+  bool sql_routing{};
 };
 
 ServerOptions server_options(int argc, char* argv[]) {
@@ -44,7 +51,9 @@ ServerOptions server_options(int argc, char* argv[]) {
   bool has_graph_id = false;
   for (int index = 1; index < argc; ++index) {
     const std::string_view option(argv[index]);
-    if (option == "--port" && !has_port && index + 1 < argc) {
+    if (option == "--sql-routing" && !options.sql_routing) {
+      options.sql_routing = true;
+    } else if (option == "--port" && !has_port && index + 1 < argc) {
       options.port = isochrone::rpc::parse_port(argv[++index]);
       has_port = true;
     } else if (option == "--compute-capacity" && !has_compute_capacity &&
@@ -78,8 +87,49 @@ ServerOptions server_options(int argc, char* argv[]) {
         "This build has no graph snapshot loader; enable BUILD_GRAPH_SNAPSHOT_LOADER.");
   }
 #endif
+#if !defined(ISOCHRONE_WITH_SQL_ROUTING) || !ISOCHRONE_WITH_SQL_ROUTING
+  if (options.sql_routing) {
+    throw std::invalid_argument("This build has no SQL routing source; enable BUILD_SQL_ROUTING.");
+  }
+#endif
   return options;
 }
+
+#if defined(ISOCHRONE_WITH_SQL_ROUTING) && ISOCHRONE_WITH_SQL_ROUTING
+std::string env_text(const char* name, const char* fallback) {
+  const char* value = std::getenv(name);
+  return value ? value : fallback;
+}
+
+std::size_t env_size(const char* name, std::size_t fallback,
+                     std::size_t minimum, std::size_t maximum) {
+  const std::string value = env_text(name, "");
+  if (value.empty()) return fallback;
+  std::size_t parsed{};
+  const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+  if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
+      parsed < minimum || parsed > maximum) {
+    throw std::invalid_argument("Invalid SQL routing resource configuration.");
+  }
+  return parsed;
+}
+
+isochrone::paged::SqlTileConfig sql_config(int capacity) {
+  isochrone::paged::SqlTileConfig config;
+  config.host = env_text("MYSQL_HOST", "127.0.0.1");
+  config.user = env_text("MYSQL_USER", "livingcircle");
+  config.password = env_text("MYSQL_PASSWORD", "");
+  config.database = env_text("MYSQL_DATABASE", "livingcircle");
+  config.port = static_cast<unsigned>(env_size("MYSQL_PORT", 3306, 1, 65535));
+  config.pool_size = static_cast<unsigned>(env_size("ROUTING_SQL_POOL_SIZE",
+      static_cast<std::size_t>(std::min(capacity, 4)), 1, 64));
+  config.io_timeout_seconds = static_cast<unsigned>(env_size("ROUTING_SQL_TIMEOUT_SECONDS", 2, 1, 30));
+  config.cache_bytes = env_size("ROUTING_CACHE_BYTES", config.cache_bytes, 32*1024*1024, 4ULL*1024*1024*1024);
+  config.decode_reservation_bytes = env_size("ROUTING_DECODE_RESERVATION_BYTES",
+      config.decode_reservation_bytes, 24*1024*1024, config.cache_bytes);
+  return config;
+}
+#endif
 
 }  // namespace
 
@@ -138,8 +188,15 @@ int main(int argc, char* argv[]) {
 #endif
     // The service owns the snapshot and is constructed before its borrowing
     // server. No request can observe a partially loaded graph.
+    std::shared_ptr<isochrone::paged::SqlTileSource> sql_source;
+#if defined(ISOCHRONE_WITH_SQL_ROUTING) && ISOCHRONE_WITH_SQL_ROUTING
+    if (options.sql_routing) {
+      sql_source = std::make_shared<isochrone::paged::SqlTileSource>(
+          sql_config(options.compute_capacity));
+    }
+#endif
     isochrone::rpc::EngineServiceImpl service(
-        options.compute_capacity, std::move(snapshot));
+        options.compute_capacity, std::move(snapshot), std::move(sql_source));
     grpc::ServerBuilder builder;
     const std::string address = isochrone::rpc::loopback_address(options.port);
     int selected_port{};

@@ -327,11 +327,8 @@ def refresh_manifest(region: RegionPackage) -> None:
 
 def validate_region_center(center, region: RegionPackage | None = None) -> None:
     region = region or load_region(verify_chunks=False)
-    if region.storage_backend == 'mysql':
-        graph, bounds = region.graph_store.header, region.graph_store.bounds_meters
-    else:
-        description = region.graph_description()
-        graph, bounds = description['header'], description['boundsMeters']
+    description = region.graph_description()
+    graph, bounds = description['header'], description['boundsMeters']
     origin_key = 'originWgs84' if 'originWgs84' in graph else 'originBd09'
     origin = graph[origin_key]
     if center.coordType == ('wgs84ll' if origin_key == 'originWgs84' else 'bd09ll'):

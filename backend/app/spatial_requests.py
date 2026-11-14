@@ -56,6 +56,10 @@ def complete_spatial_payload(payload, metadata, *, reason):
     Read immutable chunks owned by the original analysis, never the latest
     editor network. Call from a worker thread; no mutation of graph templates.
     """
+    if metadata.get('_routingRegionRef') is not None:
+        # The C++ view follows adjacency on demand even for exact facilities
+        # and routes. No whole-graph Python expansion in this mode.
+        return payload
     context = metadata.get('_regionReadContext')
     if context is None or metadata.get('_spatialGraphComplete'):
         return payload

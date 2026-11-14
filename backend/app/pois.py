@@ -163,10 +163,24 @@ class AccessIndex:
                         self.cells.setdefault((x, y), []).append((edge, a, b))
 
     def match(self, point):
+        return self._match_segments(
+            self.cells.get((math.floor(point[0] / 20), math.floor(point[1] / 20)), []),
+            point, self.tolerance)
+
+    @staticmethod
+    def match_edges(edges, point, tolerance):
+        # SQL already selected a bounded neighborhood. A one-point query must
+        # not expand every long segment into a second unbounded bbox grid.
+        segments = ((edge, a, b) for edge in edges if is_walkway(edge)
+                    for a, b in zip(edge['pathMeters'], edge['pathMeters'][1:]))
+        return AccessIndex._match_segments(segments, point, tolerance)
+
+    @staticmethod
+    def _match_segments(segments, point, tolerance):
         candidates = {}
-        for edge, a, b in self.cells.get((math.floor(point[0] / 20), math.floor(point[1] / 20)), []):
+        for edge, a, b in segments:
             distance, projected = _projection(point, a, b)
-            limit = min(self.tolerance, edge.get("widthMeters", 0) / 2) if is_shared_walkway(edge) else self.tolerance
+            limit = min(tolerance, edge.get("widthMeters", 0) / 2) if is_shared_walkway(edge) else tolerance
             if distance <= limit and (edge["id"] not in candidates or distance < candidates[edge["id"]][0]):
                 candidates[edge["id"]] = (distance, edge, projected)
         ordered = sorted(candidates.values(), key=lambda item: (item[0], item[1]["id"]))
@@ -180,6 +194,12 @@ class AccessIndex:
         ):
             return None, "ambiguous_side"
         return (edge, point if is_shared_walkway(edge) else projected, distance), "mapped_unverified"
+
+
+def _match_paged_access(context, point, tolerance):
+    width = context.snapshot.metadata.get('maxSharedWidthMeters', 0)
+    edges = context.local_edges(point, max(tolerance, width / 2 + 3))
+    return AccessIndex.match_edges(edges, point, tolerance)
 
 
 async def enrich_engine_pois(payload: dict, metadata: dict, center: CenterPoint, *, refresh=False,
@@ -224,7 +244,9 @@ async def enrich_engine_pois(payload: dict, metadata: dict, center: CenterPoint,
         if records:
             project, alignment = await asyncio.wait_for(service.frame(metadata, cache_only=cache_only), timeout=5)
             info["alignment"] = alignment
-            index = AccessIndex(payload["edges"], max(0, min(5, settings.poi_snap_meters)))
+            paged_context = metadata.get('_pagedRegionContext')
+            snap_meters = max(0, min(5, settings.poi_snap_meters))
+            index = None if paged_context else AccessIndex(payload['edges'], snap_meters)
             facilities = list(payload.get("facilities", []))
             existing = {item["id"] for item in facilities}
             for record in records:
@@ -240,7 +262,13 @@ async def enrich_engine_pois(payload: dict, metadata: dict, center: CenterPoint,
                 if navigation is None:
                     record["accessStatus"] = "coordinate_alignment_outside_grid"
                     continue
-                match, status = index.match(navigation)
+                if paged_context is not None:
+                    # Complete local spatial query includes intersecting long
+                    # edges; release each bounded neighborhood before the next.
+                    match, status = await asyncio.to_thread(
+                        _match_paged_access, paged_context, navigation, snap_meters)
+                else:
+                    match, status = index.match(navigation)
                 record["accessStatus"] = status
                 if match is not None:
                     edge, point, distance = match

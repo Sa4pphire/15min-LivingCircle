@@ -52,6 +52,9 @@ async def _respond(operation):
     except RegionStoreError as exc:
         raise HTTPException(503, detail={'code': 'NAVIGATION_REGION_UNAVAILABLE', 'message': '区域数据服务暂时不可用，请稍后重试。'}) from exc
     except EngineError as exc:
+        if exc.code in ('QUERY_BUDGET_EXCEEDED', 'ROUTING_BUDGET_EXCEEDED'):
+            raise HTTPException(422, detail={'code': exc.code,
+                'message': '本次路线超过计算或读取预算，尚未完成；请缩短路线后重试。'}) from exc
         origin_errors = {
             'ORIGIN_NOT_ON_WALKWAY': '起点无法接入当前步行路网，请在道路附近重新选择。',
             'AMBIGUOUS_ORIGIN_SIDE': '起点靠近道路两侧，暂时无法确定接入侧，请在目标人行通道上重新选择。',

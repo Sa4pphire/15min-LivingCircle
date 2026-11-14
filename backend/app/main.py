@@ -397,6 +397,9 @@ async def _run_analysis(analysis_id: str, engine_input: dict,
     async def compute(payload: dict) -> dict:
         # Carry the identity selected during preparation through every stage;
         # never attach today's configured ID to an independently loaded graph.
+        region_ref = network_meta.get('_routingRegionRef')
+        if region_ref is not None:
+            return await run_engine(payload, region_ref=region_ref)
         graph_id = network_meta.get("graphId")
         if graph_id is not None:
             return await run_engine(payload, graph_id=graph_id)
@@ -423,7 +426,7 @@ async def _run_analysis(analysis_id: str, engine_input: dict,
             report['metadata']['regionId'] = metadata['regionId']
         if metadata.get('packageVersionId'):
             report['metadata']['packageVersionId'] = metadata['packageVersionId']
-        for key in ('readModelVersion', 'storageBackend'):
+        for key in ('readModelVersion', 'routingModelVersion', 'storageBackend'):
             if metadata.get(key) is not None:
                 report['metadata'][key] = metadata[key]
         if metadata.get('graphId'):
@@ -612,6 +615,11 @@ async def _run_local_experiment(experiment_id: str, engine_input: dict,
 
 def _load_analysis_input(request: AnalysisRequest, network_path: Path | None):
     """Only file/input preparation runs in the thread pool, not admission/state."""
+    if settings.cpp_engine_paged_sql:
+        from .paged_context import load_paged_context, prepare_paged_request
+        context = load_paged_context(request.regionId, request.packageVersionId)
+        payload, metadata = prepare_paged_request(context, request.center, request.originEdgeId)
+        return payload, metadata, request.center, request.includePois, request.refreshPois
     fixed = _select_fixed_graph(request.regionId, network_path, request.packageVersionId)
     if fixed is not None:
         engine_input, network_meta = fixed.prepare_request(request.center, request.originEdgeId)
@@ -673,6 +681,8 @@ def _load_sampled_input(request: AnalysisRequest):
 
 def _load_local_experiment_input(request: LocalExperimentRequest,
                                  network_path: Path | None):
+    if settings.cpp_engine_paged_sql:
+        raise UnsupportedAreaError('局部边界实验暂不支持 SQL 分页模式，请使用独立的文件模式实例。')
     region = load_region() if settings.region_storage_backend == 'mysql' else None
     engine_input, network_meta = load_local_experiment_request(
         request.center, request.originEdgeId, network_path=network_path, region=region)
