@@ -22,6 +22,16 @@ export function validateRegion(region) {
     minY: -bounds.maxY, maxY: -bounds.minY } };
 }
 
+export function validateRegionPoiSnapshot(pois, region) {
+  const originKey = region.geographicCoordType === 'bd09ll' ? 'originBd09' : 'originWgs84';
+  if (pois?.schemaVersion !== 1 || pois.regionId !== region.id || pois.coordType !== 'bd09ll' ||
+      pois.engineAxis !== 'east-north' || JSON.stringify(pois[originKey]) !== JSON.stringify(region.geographicOrigin) ||
+      !validRegionPoiItems(pois.items)) {
+    throw new Error('区域地点数据与当前区域不一致');
+  }
+  return pois;
+}
+
 async function readRegion(endpoint, fetchImpl, { signal } = {}) {
   async function read(url) {
     const response = await fetchImpl(url, { cache: "no-cache", signal });
@@ -43,11 +53,7 @@ async function readRegion(endpoint, fetchImpl, { signal } = {}) {
   if (JSON.stringify(context[originKey]) !== JSON.stringify(metadata.geographicOrigin)) {
     throw new Error("区域底图与路网原点不一致");
   }
-  if (pois && (pois.schemaVersion !== 1 || pois.regionId !== metadata.id || pois.coordType !== 'bd09ll' ||
-      pois.engineAxis !== 'east-north' || JSON.stringify(pois[originKey]) !== JSON.stringify(metadata.geographicOrigin) ||
-      !validRegionPoiItems(pois.items))) {
-    throw new Error('区域地点数据与当前区域不一致');
-  }
+  if (pois) validateRegionPoiSnapshot(pois, metadata);
   return Object.freeze({ ...metadata, context, alignment, pois });
 }
 

@@ -18,12 +18,12 @@ import {
 } from "./mapGeometry";
 import "./realMap.css";
 import { maxPoiRankForZoom, poiAccessLabel, poiCategoryStyles, poiRank, regionPoiCandidates, visiblePois } from "./poiFacilities.js";
-import { createNativeViewportBounds, localViewportBounds, readViewportPois } from './viewportPoiClient.js';
+import { createNativeViewportBounds, createViewportPoiCache, localViewportBounds } from './viewportPoiClient.js';
 import PoiIcon from './PoiIcon.vue';
 import { cppOverviewFit, cppOverviewInsets, cppOverviewPoints } from "./cppOverview.js";
 import { navigationOverviewFit, navigationOverviewPoints } from './navigationOverview.js';
 import { createNativeNavigationCamera, interpolateNavigationCamera } from './navigationCamera.js';
-import { coverageFeatures, coverageColor, coverageDescription } from './serviceCoverage.js';
+import { coverageColor, coverageDescription } from './serviceCoverage.js';
 
 const props = defineProps({
   candidate: { type: Object, default: null },
@@ -37,9 +37,8 @@ const props = defineProps({
   analysisMode: { type: String, default: "preview" },
   selectionDisabled: { type: Boolean, default: false },
   showBlindZones: { type: Boolean, default: false },
-  serviceCoverage: { type: Object, default: null },
+  coverageView: { type: Object, default: null },
   coverageCategory: { type: String, default: 'all' },
-  coverageEstimate: { type: Boolean, default: false },
 });
 const emit = defineEmits(["select", "poi-select", "poi-navigate", "poi-route-retry", "poi-dismiss", "coverage-select"]);
 const blindClipId = useId();
@@ -89,11 +88,10 @@ const selectedPoi = ref(null);
 const viewportPoiItems = shallowRef(region.pois?.items ?? []);
 const viewportPoiStatus = ref('');
 const nativePoiBounds = createNativeViewportBounds(region);
-let viewportPoiAbort;
+const viewportPoiCache = region.poiQueryUrl ? createViewportPoiCache(region) : null;
+let stopViewportPoiWatch;
 let viewportPoiTimer;
 let viewportPoiGeneration = 0;
-let completedPoiQuery = '';
-let completedPoiStatus = '';
 let map;
 let BMap;
 let observer;
@@ -406,8 +404,7 @@ function blindZoneStyle(properties, surface) {
   const color = coverageColor(properties, props.coverageCategory);
   return { '--blind-fill': properties.unknown ? `url(#${blindClipId}-${surface}-unknown)` : `${color}38`, '--blind-stroke': `${color}99` };
 }
-const visibleCoverage = computed(() => props.showBlindZones
-  ? coverageFeatures(props.serviceCoverage, props.coverageCategory, props.coverageEstimate) : []);
+const visibleCoverage = computed(() => props.showBlindZones ? props.coverageView?.features ?? [] : []);
 const fallbackBlindZones = computed(() => {
   if (!mapAlignment.value) return [];
   return visibleCoverage.value.flatMap(feature => {
@@ -478,8 +475,6 @@ const projectedResult = computed(() => {
     area: projectGeometry(result.isochrone?.geometry),
     walkways: (props.analysisMode === "cpp" ? [] : result.reachableWalkways?.features ?? []).map((feature) =>
       projectGeometry(feature.geometry)),
-    gaps: (result.blindZoneWalkways?.features ?? []).map((feature) =>
-      projectGeometry(feature.geometry)),
     blindZones: visibleCoverage.value.map((feature) => ({
       d: geometryToSvgPath(feature.geometry, project), properties: feature.properties,
     })),
@@ -503,10 +498,11 @@ const navigationPoi = computed(() => {
 
 // A named journey endpoint is separate from the analysis inventory: it may be
 // outside the approximate 15-minute polygon or outside the five POI categories.
+const inventoryPois = computed(() => regionPoiCandidates(region, viewportPoiItems.value));
 const displayPois = computed(() => {
   const candidates = props.candidate && props.analysisComplete && props.analysisResult
     ? visiblePois(props.analysisResult) : [];
-  const entries = new Map(regionPoiCandidates(region, viewportPoiItems.value).map(poi => [poi.id, poi]));
+  const entries = new Map(inventoryPois.value.map(poi => [poi.id, poi]));
   // Computed facilities carry route eligibility; viewport-only points do not.
   for (const poi of candidates) entries.set(poi.id, poi);
   if (selectedPoi.value && !selectedPoi.value.navigation && !entries.has(selectedPoi.value.id)) {
@@ -538,57 +534,68 @@ const visiblePoiRank = computed(() => {
   return maxPoiRankForZoom(fallbackView.value.scale, minimum, maximum);
 });
 
+function nativeViewportCorners(width, height, margin = 0) {
+  const unproject = map.pixelToPoint ?? map.overlayPixelToPoint;
+  if (!unproject) return [];
+  const left = -margin, top = -margin, right = width + margin, bottom = height + margin;
+  return [[left, top], [right, top], [right, bottom], [left, bottom]].map(([x, y]) => {
+    const point = unproject.call(map, new BMap.Pixel(x, y));
+    return [point.lng, point.lat];
+  });
+}
+
 function currentPoiBounds() {
   const { width, height } = viewport.value;
   if (width <= 1 || height <= 1) return null;
   if (mapState.value === 'ready' && map && BMap) {
-    const unproject = map.pixelToPoint ?? map.overlayPixelToPoint;
-    if (!unproject || !mapAlignment.value) return null;
-    const corners = [[0, 0], [width, 0], [width, height], [0, height]].map(([x, y]) => {
-      const point = unproject.call(map, new BMap.Pixel(x, y));
-      return [point.lng, point.lat];
-    });
-    return nativePoiBounds(corners, bd09ToLocal);
+    if (!mapAlignment.value) return null;
+    return nativePoiBounds(nativeViewportCorners(width, height), bd09ToLocal);
   }
   const { scale, translateX, translateY } = fallbackView.value;
   return localViewportBounds([[0, 0], [width, height]].map(([x, y]) =>
     [(x - translateX) / scale, (y - translateY) / scale]), region.boundsMeters);
 }
 
+function showViewportPois(batch) {
+  viewportPoiItems.value = batch.items;
+  viewportPoiStatus.value = batch.truncated ? '当前视口地点较多，仅显示部分，请放大地图查看。' : '';
+  if (batch === viewportPoiCache.peekFull()) {
+    clearTimeout(viewportPoiTimer);
+    stopViewportPoiWatch?.(); // The immutable inventory now covers every camera position and rank.
+  }
+}
+
 function scheduleViewportPois() {
-  if (!region.poiQueryUrl) return;
+  if (!viewportPoiCache) return;
   clearTimeout(viewportPoiTimer);
-  viewportPoiAbort?.abort();
   const generation = ++viewportPoiGeneration;
+  const full = viewportPoiCache.peekFull();
+  if (full) {
+    showViewportPois(full);
+    return;
+  }
   viewportPoiTimer = setTimeout(async () => {
     if (destroyed) return;
     const bounds = currentPoiBounds();
     if (!bounds) {
-      viewportPoiItems.value = [];
-      completedPoiQuery = '';
       viewportPoiStatus.value = mapState.value === 'ready' && !mapAlignment.value
         ? '地点坐标尚未准备好，暂时无法读取当前视口。' : '';
       return;
     }
-    const key = JSON.stringify([bounds, visiblePoiRank.value]);
-    if (key === completedPoiQuery) {
-      viewportPoiStatus.value = completedPoiStatus;
+    const rank = visiblePoiRank.value;
+    const cached = viewportPoiCache.peek(bounds, rank);
+    if (cached) {
+      showViewportPois(cached);
       return;
     }
-    const controller = new AbortController();
-    viewportPoiAbort = controller;
     viewportPoiStatus.value = '正在读取当前视口地点…';
     try {
-      const result = await readViewportPois(region, bounds, visiblePoiRank.value, { signal: controller.signal });
-      if (destroyed || controller.signal.aborted || generation !== viewportPoiGeneration) return;
-      viewportPoiItems.value = result.items;
-      completedPoiQuery = key;
-      completedPoiStatus = result.truncated ? '当前视口地点较多，仅显示部分，请放大地图查看。' : '';
-      viewportPoiStatus.value = completedPoiStatus;
+      const result = await viewportPoiCache.load(bounds, rank);
+      if (destroyed) return;
+      // A completed full snapshot also serves a camera that moved during its download.
+      if (generation === viewportPoiGeneration || result === viewportPoiCache.peekFull()) showViewportPois(result);
     } catch (error) {
-      if (destroyed || controller.signal.aborted || generation !== viewportPoiGeneration) return;
-      viewportPoiItems.value = [];
-      completedPoiQuery = '';
+      if (destroyed || generation !== viewportPoiGeneration || error.name === 'AbortError') return;
       viewportPoiStatus.value = error.message || '当前视口地点读取失败，请移动地图后重试。';
     }
   }, 180);
@@ -596,23 +603,70 @@ function scheduleViewportPois() {
 
 const poiMarkers = computed(() => {
   projectionVersion.value;
-  return displayPois.value.flatMap((poi) => {
-    // Keep the active destination visible; inventory and route candidates stay intact.
-    if (!poi.navigation && poi.id !== selectedPoi.value?.id && poiRank(poi) > visiblePoiRank.value) return [];
-    if (mapState.value === "ready" && map && BMap) {
+  const { width, height } = viewport.value;
+  if (!displayPois.value.length || width <= 1 || height <= 1) return [];
+  const margin = 32; // Icon and selection ring at the viewport edge.
+  const native = mapState.value === 'ready' && map && BMap;
+  const corners = native ? nativeViewportCorners(width, height, margin) : [];
+  const bounds = corners.length && corners.every(finitePoint)
+    ? { west: Math.min(...corners.map(p => p[0])), east: Math.max(...corners.map(p => p[0])),
+        south: Math.min(...corners.map(p => p[1])), north: Math.max(...corners.map(p => p[1])) }
+    : null;
+  const markers = [];
+  const selectedId = selectedPoi.value?.id;
+  const maxRank = visiblePoiRank.value;
+  const localView = native ? null : fallbackView.value;
+  let selectedMarker;
+  for (const poi of displayPois.value) {
+    const selected = poi.id === selectedId;
+    if (!poi.navigation && !selected && poiRank(poi) > maxRank) continue;
+    let x, y;
+    if (native) {
       const coordinate = finitePoint(poi.bd09) ? poi.bd09
         : finitePoint(poi.point) ? localToBd09(poi.point) : null;
-      if (!finitePoint(coordinate)) return [];
+      if (!finitePoint(coordinate)) continue;
+      if (!selected && !poi.navigation && bounds && (coordinate[0] < bounds.west || coordinate[0] > bounds.east
+        || coordinate[1] < bounds.south || coordinate[1] > bounds.north)) continue;
       const pixel = mapPointToOverlayPixel(coordinate);
-      return [{ ...poi, pixel: [pixel.x, pixel.y] }];
+      x = pixel.x;
+      y = pixel.y;
+    } else {
+      const point = poiLocalPoint(poi);
+      if (!point) continue;
+      x = localView.translateX + point[0] * localView.scale;
+      y = localView.translateY + point[1] * localView.scale;
     }
-    const point = poiLocalPoint(poi);
-    if (!point) return [];
-    const { scale, translateX, translateY } = fallbackView.value;
-    return [{ ...poi, pixel: [translateX + point[0] * scale, translateY + point[1] * scale] }];
-  }).sort((a, b) => Number(a.id === selectedPoi.value?.id) - Number(b.id === selectedPoi.value?.id));
+    if (!selected && !poi.navigation && (x < -margin || y < -margin || x > width + margin || y > height + margin)) continue;
+    const marker = { ...poi, pixel: [x, y] };
+    if (selected) selectedMarker = marker;
+    else markers.push(marker);
+  }
+  if (selectedMarker) markers.push(selectedMarker);
+  return markers;
 });
 const selectedPoiRoute = computed(() => props.poiRoute?.poiId === selectedPoi.value?.id ? props.poiRoute : null);
+function routeScreenPoint(point, geographic) {
+  if (mapState.value === 'ready' && map && BMap) {
+    const coordinate = geographic ? point : localToBd09(point);
+    if (!finitePoint(coordinate)) return null;
+    const pixel = mapPointToOverlayPixel(coordinate);
+    return [pixel.x, pixel.y];
+  }
+  const local = geographic ? bd09ToLocal(point) : point;
+  if (!finitePoint(local)) return null;
+  const { scale, translateX, translateY } = fallbackView.value;
+  return [translateX + local[0] * scale, translateY + local[1] * scale];
+}
+const projectedEndpoints = computed(() => {
+  projectionVersion.value;
+  const info = selectedPoiRoute.value?.projection;
+  if (!info) return [];
+  const pixel = point => point && routeScreenPoint([point[0], -point[1]], false);
+  return [info.origin, info.destination].map((endpoint, i) => ({
+    name: i ? '终点' : '起点', original: pixel(endpoint.originalPointMeters),
+    projected: pixel(endpoint.projectedPointMeters), distance: endpoint.distanceMeters,
+  }));
+});
 const selectedRoutePaths = computed(() => {
   projectionVersion.value;
   const route = selectedPoiRoute.value;
@@ -623,20 +677,7 @@ const selectedRoutePaths = computed(() => {
     const parts = [];
     let part = [];
     for (const point of samples) {
-      let projected = null;
-      if (mapState.value === 'ready' && map && BMap) {
-        const coordinate = geographic ? point : localToBd09(point);
-        if (finitePoint(coordinate)) {
-          const pixel = mapPointToOverlayPixel(coordinate);
-          projected = [pixel.x, pixel.y];
-        }
-      } else {
-        const local = geographic ? bd09ToLocal(point) : point;
-        if (finitePoint(local)) {
-          const { scale, translateX, translateY } = fallbackView.value;
-          projected = [translateX + local[0] * scale, translateY + local[1] * scale];
-        }
-      }
+      const projected = routeScreenPoint(point, geographic);
       if (finitePoint(projected)) part.push(projected);
       else { if (part.length >= 2) parts.push(part); part = []; }
     }
@@ -988,13 +1029,13 @@ function handleMapClick(event) {
 }
 
 function inspectCoverage(point) {
-  if (!props.showBlindZones || !props.serviceCoverage || !point) return false;
+  if (!props.showBlindZones || !props.coverageView || !point) return false;
   const feature = visibleCoverage.value.find(item => {
     const polygons = item.geometry.type === 'Polygon' ? [item.geometry.coordinates] : item.geometry.coordinates;
     return polygons.some(polygon => pointInPolygon(point, polygon));
   });
-  if (feature) emit('coverage-select', feature.properties);
-  else showNotice('此处没有当前筛选项的覆盖缺失标记。关闭服务覆盖后可重新选起点。');
+  emit('coverage-select', feature?.properties ?? null);
+  if (!feature) showNotice('此处没有当前筛选项的覆盖缺失标记。关闭服务覆盖后可重新选起点。');
   return true;
 }
 
@@ -1243,10 +1284,13 @@ watch(() => props.navigationDestination, () => {
 watch([mapState, viewport], () => {
   if (pendingPoiFocusRequest) focusRequestedPoi();
 }, { flush: "post" });
-watch([projectionVersion, fallbackView, viewport, visiblePoiRank, mapState, mapAlignment], scheduleViewportPois,
-  { flush: 'post', immediate: true });
+if (viewportPoiCache) {
+  stopViewportPoiWatch = watch([projectionVersion, fallbackView, viewport, visiblePoiRank, mapState, mapAlignment],
+    scheduleViewportPois, { flush: 'post' });
+}
 onMounted(() => {
   updateSize();
+  scheduleViewportPois();
   observer = new ResizeObserver(updateSize);
   observer.observe(stageEl.value);
   requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -1261,7 +1305,7 @@ onMounted(() => {
 onUnmounted(() => {
   destroyed = true;
   stopPoiFocusMotion();
-  viewportPoiAbort?.abort();
+  viewportPoiCache?.dispose();
   clearTimeout(viewportPoiTimer);
   observer?.disconnect();
   clearTimeout(noticeTimer);
@@ -1354,7 +1398,7 @@ onUnmounted(() => {
           :clip-path="`url(#${blindClipId}-fallback)`">
           <path v-for="(zone, index) in fallbackBlindZones" :key="`blind-${index}`" :d="zone.d"
             class="real-blind-zone" :style="blindZoneStyle(zone.properties, 'fallback')" fill-rule="evenodd"
-            @click.stop="emit('coverage-select', zone.properties)"><title>{{ coverageDescription(zone.properties) }}</title></path>
+            @click.stop="emit('coverage-select', zone.properties)"><title>{{ coverageDescription(zone.properties, coverageCategory) }}</title></path>
         </g>
       </g>
       <g v-if="fallbackCandidate" :style="{ transform: fallbackCandidateTransform }" class="real-candidate-mark" aria-hidden="true">
@@ -1381,7 +1425,6 @@ onUnmounted(() => {
       </defs>
       <path v-if="projectedResult?.area" :d="projectedResult.area" class="real-analysis-area" fill-rule="evenodd" />
       <path v-for="(path, index) in projectedResult?.walkways ?? []" :key="`walk-${index}`" :d="path" class="real-analysis-walkway" />
-      <path v-for="(path, index) in projectedResult?.gaps ?? []" :key="`gap-${index}`" :d="path" class="real-analysis-gap" />
       <path :d="liveBoundaryPath" class="real-live-boundary-fill" fill-rule="evenodd" />
       <path :d="liveBoundaryPath" class="real-live-boundary-outline" />
       <g v-if="liveDemoResult" class="real-demo-result">
@@ -1395,7 +1438,7 @@ onUnmounted(() => {
         :clip-path="`url(#${blindClipId}-live)`">
         <path v-for="(zone, index) in projectedResult?.blindZones ?? []" :key="`blind-${index}`" :d="zone.d"
           class="real-blind-zone" :style="blindZoneStyle(zone.properties, 'live')" fill-rule="evenodd"
-          @click.stop="emit('coverage-select', zone.properties)"><title>{{ coverageDescription(zone.properties) }}</title></path>
+          @click.stop="emit('coverage-select', zone.properties)"><title>{{ coverageDescription(zone.properties, coverageCategory) }}</title></path>
       </g>
       <g v-if="liveCandidate" :transform="`translate(${liveCandidate.x} ${liveCandidate.y})`" class="real-candidate-mark">
         <g class="real-candidate-glyph">
@@ -1404,13 +1447,21 @@ onUnmounted(() => {
       </g>
     </svg>
 
-    <svg v-if="selectedRoutePaths.length" class="real-cpp-route-layer"
+    <svg v-if="selectedRoutePaths.length || projectedEndpoints.length" class="real-cpp-route-layer"
       :viewBox="`0 0 ${viewport.width} ${viewport.height}`" aria-hidden="true">
       <g :key="`${selectedPoiRoute.poiId}:${selectedPoiRoute.sequence}`">
         <path v-for="segment in selectedRoutePaths" :key="`casing-${segment.id}`" :d="segment.d" class="real-cpp-route-casing" />
         <path v-for="segment in selectedRoutePaths" :key="segment.id" :d="segment.d"
           class="real-cpp-selected-route" :class="{ 'is-access': segment.access, 'is-baidu': segment.baidu }"
           :pathLength="segment.access ? undefined : 1" :style="{ '--route-delay': segment.delay }" />
+        <g v-for="end in projectedEndpoints" :key="end.name" class="route-projection-point">
+          <path v-if="selectedPoiRoute.status !== 'ready' && end.original && end.projected"
+            :d="linePath([end.original, end.projected])" class="real-cpp-selected-route is-access" />
+          <circle v-if="end.original && end.distance > 0" :cx="end.original[0]" :cy="end.original[1]"
+            r="3" fill="white" stroke="#b07754" stroke-width="1.5" />
+          <circle v-if="end.projected" :cx="end.projected[0]" :cy="end.projected[1]"
+            r="4" fill="#327793" stroke="white" stroke-width="1.5" />
+        </g>
       </g>
     </svg>
     <svg v-if="poiMarkers.length" class="real-poi-layer"
@@ -1443,12 +1494,15 @@ onUnmounted(() => {
       <template v-else-if="selectedPoiRoute?.status === 'ready'">
         <strong class="real-cpp-route-summary">{{ (selectedPoiRoute.travelTimeSeconds / 60).toFixed(1) }} 分钟 · {{ Math.round(selectedPoiRoute.lengthMeters) }} 米</strong>
         <small v-if="selectedPoiRoute.algorithm === 'baidu_walking'">百度步行参考路线 · {{ selectedPoiRoute.cacheSource === 'analysis' ? '复用当前分析路线' : selectedPoiRoute.cacheSource === 'shared_cache' ? '使用路线缓存' : '路线查询完成' }}</small>
-        <small v-else>{{ selectedPoiRoute.independentNavigation ? '区域路网步行路线' : '模拟步行路线' }} · 过街预计等待 {{ Math.round(selectedPoiRoute.crossingWaitSeconds) }} 秒</small>
-        <small v-if="selectedPoiRoute.destinationAccessMode === 'estimated_straight_line'" class="real-cpp-route-warning">其中约 {{ Math.round(selectedPoiRoute.destinationAccessDistanceMeters) }} 米按直线估算，实际通行可能有差异。</small>
+        <small v-else>{{ selectedPoiRoute.independentNavigation && !selectedPoiRoute.projection ? '区域路网步行路线' : '模拟步行路线' }} · 过街预计等待 {{ Math.round(selectedPoiRoute.crossingWaitSeconds) }} 秒</small>
+        <small v-if="!selectedPoiRoute.projection && selectedPoiRoute.destinationAccessMode === 'estimated_straight_line'" class="real-cpp-route-warning">其中约 {{ Math.round(selectedPoiRoute.destinationAccessDistanceMeters) }} 米按直线估算，实际通行可能有差异。</small>
         <small v-if="selectedPoiRoute.withinThreshold === false">这条路线超过 15 分钟。</small>
         <small v-if="selectedRouteClipped">本地底图仅显示已校准范围内的路径；百度预计耗时与距离为全程数据。</small>
       </template>
       <small v-else-if="selectedPoiRoute?.message">{{ selectedPoiRoute.message }}</small>
+      <small v-if="selectedPoiRoute?.projection" class="real-cpp-route-warning">
+        模拟投影 · {{ projectedEndpoints.map(end => end.distance == null ? end.name + '无附近步道' : end.name + '偏移 ' + Math.round(end.distance) + ' 米').join('，') }}<template v-if="selectedPoiRoute.projection.adjusted">。已选附近互通步道</template>
+      </small>
       <button v-if="selectedPoiRoute?.status === 'error'" type="button" class="real-cpp-route-retry" @click.stop="retrySelectedPoiRoute">{{ selectedPoiRoute.requiresOriginReselection ? '重新选择起点' : '重试路线' }}</button>
       <small v-if="selectedPoi.address">{{ selectedPoi.address }}</small>
       <button v-if="selectedPoiRoute?.status !== 'error'" type="button" class="real-poi-navigate"

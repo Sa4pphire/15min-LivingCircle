@@ -5,6 +5,12 @@ const geographicPoint = point => finitePoint(point) && Math.abs(point[0]) <= 180
 const placePoint = point => point == null || (point.coordType === 'bd09ll' && geographicPoint([point.lng, point.lat]));
 const nonnegative = value => Number.isFinite(value) && value >= 0;
 
+function validProjectionEndpoint(endpoint) {
+  if (!finitePoint(endpoint?.originalPointMeters)) return false;
+  if (endpoint.projectedPointMeters === null) return endpoint.distanceMeters === null && endpoint.edgeId === null;
+  return finitePoint(endpoint.projectedPointMeters) && nonnegative(endpoint.distanceMeters) && typeof endpoint.edgeId === 'string';
+}
+
 async function responseJson(response) {
   let body;
   try { body = await response.json(); }
@@ -44,9 +50,14 @@ export function normalizeNavigationRoute(route, expected, region) {
   if (route?.schemaVersion !== 1 || route.regionId !== expected.regionId ||
       route.regionVersion !== expected.regionVersion || route.candidateId !== expected.candidateId ||
       !['ready', 'unmapped', 'unreachable'].includes(route.status) ||
-      (route.status === 'unmapped' ? route.algorithm !== null : route.algorithm !== 'astar') ||
+      !validRouteAlgorithm(route) ||
       route.coordType !== region.geographicCoordType) {
     throw new Error('路线与当前区域或目的地不一致，请重新搜索。');
+  }
+  if (route.projection && (!validProjectionEndpoint(route.projection.origin) ||
+      !validProjectionEndpoint(route.projection.destination) ||
+      (route.status === 'ready' && (!route.projection.origin.edgeId || !route.projection.destination.edgeId)))) {
+    throw new Error('导航返回的路网投影坐标无效，请重新计算。');
   }
   const destination = route.destination;
   if (!destination || typeof destination.name !== 'string' || typeof destination.address !== 'string' ||
@@ -83,6 +94,12 @@ export function normalizeNavigationRoute(route, expected, region) {
     return { id: `navigation:${route.candidateId}:${index}`, kind, points: localize(segment.geometry), startProgress };
   });
   return { ...normalized, points, segments };
+}
+
+function validRouteAlgorithm(route) {
+  if (route.status === 'unmapped') return route.algorithm === null;
+  if (route.status === 'unreachable' && route.projection && route.algorithm === null) return true;
+  return route.algorithm === 'astar';
 }
 
 export async function requestNavigationRoute(request, region, { signal, fetchImpl = fetch } = {}) {

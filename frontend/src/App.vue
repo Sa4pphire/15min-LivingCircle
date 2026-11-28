@@ -5,27 +5,29 @@ import LifeCircleReport from "./LifeCircleReport.vue";
 import NeighborhoodFooter from "./NeighborhoodFooter.vue";
 import NavigationSearch from "./NavigationSearch.vue";
 import AgentChatPanel from "./AgentChatPanel.vue";
-import { visiblePois } from "./poiFacilities.js";
+import { poiCategoryStyles, visiblePois } from "./poiFacilities.js";
 import { normalizeCppPoiRoute, requestCppMapAnalysis, requestCppPoiRoute } from "./cppAnalysisClient.js";
 import { normalizeSampledPoiRoute, requestSampledMapAnalysis, requestSampledPoiRoute } from "./sampledAnalysisClient.js";
 import { requestAgentJourneyRoute, sameAgentContext, sameAgentScope } from "./agentClient.js";
 import { createLocalBd09Alignment } from "./mapAsset.js";
 import { wgsToLocal } from "./mapGeometry.js";
 import { getActiveRegion } from "./regionLoader.js";
-import { requestServiceCoverage, serviceLabels, coverageDescription } from './serviceCoverage.js';
+import { requestServiceCoverage, serviceLabels, coverageDescription, coverageView,
+  missingCountColors } from './serviceCoverage.js';
 import { useNavigationSearch } from './useNavigationSearch.js';
 
 const region = getActiveRegion();
+const osmRoads = region.source?.provider === 'OpenStreetMap contributors';
+const osmPlaces = (region.poiSource ?? region.pois?.source)?.provider === 'OpenStreetMap contributors';
 const emit = defineEmits(['choose-region']);
 const pageViewport = ref(null);
 const detailPage = ref(null);
 const activePage = ref(0);
-const requestedMode = new URLSearchParams(window.location.search).get("mode");
-const mapMode = ref(requestedMode === "synthetic" ? "synthetic" : "real");
+const mapMode = ref("synthetic");
 const showBlindZones = ref(false);
 const sharedMapMounted = ref(true);
 const mapModes = [
-  { id: "real", label: "在线计算", description: "用在线地图查询步行范围和路线" },
+  { id: "real", label: "在线计算", description: "暂未开放" },
   { id: "synthetic", label: "合成模拟", description: "用现有区域数据体验步行范围" },
 ];
 const mapZoomTier = ref("medium");
@@ -86,15 +88,24 @@ const coverageError = ref('');
 const coverageSelection = ref(null);
 let coverageAbort;
 const coverageKey = computed(() => JSON.stringify(agentContext.value));
+const currentCoverage = computed(() => coverageView(serviceCoverage.value, coverageCategory.value, coverageEstimate.value));
+const canEstimateSelection = computed(() => {
+  const data = serviceCoverage.value;
+  const category = coverageCategory.value;
+  return data?.canEstimate && (category === 'all' || (!data.categoryCompleteness[category]
+    && data.estimated.properties.assessedCategoryIds.includes(category)));
+});
 const coverageStatus = computed(() => {
   if (!agentContext.value) return '先生成步行范围，再查看服务覆盖。';
-  if (coverageLoading.value) return '正在查询市场、药店、小学的服务覆盖…';
+  if (coverageLoading.value) return '正在计算五类地点的服务覆盖…';
   if (coverageError.value) return coverageError.value;
-  if (!serviceCoverage.value) return '正在准备服务覆盖数据。';
-  if (!serviceCoverage.value.complete) return coverageEstimate.value && serviceCoverage.value.canEstimate
-    ? '基于现有服务点的覆盖估算 · 清单不完整，不能据此确认盲区'
-    : '灰色斜线：数据不足，无法判定；可补充查询或查看估算。';
-  return '直线 1 公里服务覆盖 · 检索分页已完成，非实地核验结果';
+  const view = currentCoverage.value;
+  if (!view) return '正在准备服务覆盖数据。';
+  if (!view.included.length) return '灰色斜线表示当前类别的数据不足，覆盖情况未知。';
+  const result = view.estimated ? '按已收录点位估算。' : '按已完成查询的类别计算。';
+  const excluded = view.unknown.map(key => serviceLabels[key]).join('、');
+  return result + (excluded ? `${excluded}的数据不足，未计入缺失类别数。` : '')
+    + (view.features.length ? '' : '当前筛选下没有可显示的缺口。');
 });
 async function loadCoverage(online = false) {
   coverageAbort?.abort();
@@ -527,7 +538,6 @@ async function startAgentJourney({ action, conversationId }) {
 }
 
 function showReportServices() {
-  switchMapMode('real');
   showBlindZones.value = true;
   goToPage(0);
 }
@@ -575,7 +585,7 @@ watch(mapMode, mode => {
 });
 
 function switchMapMode(mode) {
-  if (!["real", "synthetic"].includes(mode)) return;
+  if (mode !== "synthetic") return;
   showBlindZones.value = false;
   if (mapMode.value === mode) return;
   cancelAgentJourney(false);
@@ -705,7 +715,7 @@ onUnmounted(() => {
                 :analysis-complete="mapMode === 'synthetic' ? cppAnalysisState === 'complete' : realAnalysisState === 'complete'"
                 :zoom-tier="mapZoomTier" :overview-request-id="mapOverviewRequestId"
                 :show-blind-zones="showBlindZones"
-                :service-coverage="serviceCoverage" :coverage-category="coverageCategory" :coverage-estimate="coverageEstimate"
+                :coverage-view="currentCoverage" :coverage-category="coverageCategory"
                 @coverage-select="coverageSelection = $event"
                 :poi-focus-request="navigationFocusRequest || (mapMode === 'synthetic' ? cppPoiFocusRequest : realPoiFocusRequest)"
                 :poi-route="navigationRoute || (mapMode === 'synthetic' ? cppPoiRoute : realPoiRoute)"
@@ -717,25 +727,31 @@ onUnmounted(() => {
             </Transition>
             <!-- Replay a light reveal without remounting the shared base map. -->
             <div :key="mapMode" class="map-mode-wash" aria-hidden="true"></div>
-            <aside v-if="showBlindZones" class="service-coverage-panel" aria-label="三类服务覆盖"
+            <aside v-if="showBlindZones" class="service-coverage-panel" aria-label="五类地点服务覆盖"
               @pointerdown.stop @click.stop @dblclick.stop @wheel.stop>
-              <strong>1 公里服务覆盖</strong>
+              <strong>五类地点服务覆盖</strong>
               <label>查看 <select v-model="coverageCategory">
-                <option value="all">综合缺失</option>
-                <option v-for="(label, key) in serviceLabels" :key="key" :value="key">缺少{{ label }}</option>
+                <option value="all">综合覆盖</option>
+                <option v-for="(label, key) in serviceLabels" :key="key" :value="key">{{ label }}</option>
               </select></label>
               <p role="status">{{ coverageStatus }}</p>
-              <p v-if="serviceCoverage" class="coverage-counts">
+              <p v-if="serviceCoverage" class="coverage-counts" aria-label="本次覆盖计算的候选地点数">
                 <span v-for="(label, key) in serviceLabels" :key="key">{{ label }} {{ serviceCoverage.categoryCounts[key] }} · {{ serviceCoverage.categoryCompleteness[key] ? '查询完整' : '待补齐' }}</span>
               </p>
-              <label v-if="serviceCoverage?.canEstimate"><input type="checkbox" v-model="coverageEstimate">查看现有服务点的覆盖估算</label>
-              <div v-if="serviceCoverage?.complete || (coverageEstimate && serviceCoverage?.canEstimate)" class="coverage-legend">
-                <template v-if="coverageCategory === 'all'"><span><i style="background:#d2aa32"></i>缺 1 类</span><span><i style="background:#e48636"></i>缺 2 类</span><span><i style="background:#d3484a"></i>缺 3 类</span></template>
-                <span v-else>仅显示缺少{{ serviceLabels[coverageCategory] }}的区域</span>
+              <label v-if="canEstimateSelection">
+                <input type="checkbox" v-model="coverageEstimate">按已收录点位估算覆盖
+              </label>
+              <div v-if="currentCoverage?.included.length" class="coverage-legend">
+                <template v-if="coverageCategory === 'all'">
+                  <span v-for="n in currentCoverage.included.length" :key="n"><i :style="{ background: missingCountColors[n - 1] }"></i>缺 {{ n }} 类</span>
+                </template>
+                <span v-else><i :style="{ background: poiCategoryStyles[coverageCategory].color }"></i>{{ serviceLabels[coverageCategory] }}服务半径外</span>
               </div>
-              <button type="button" :disabled="coverageLoading || !agentContext" @click="loadCoverage(true)">补充查询服务点</button>
-              <small>按直线距离估算，非步行距离。连续覆盖面不代表 10 米定位精度。</small>
-              <p v-if="coverageSelection">{{ coverageDescription(coverageSelection) }}</p>
+              <button v-if="coverageError" type="button" @click="loadCoverage()">重新读取覆盖数据</button>
+              <button v-else-if="serviceCoverage && serviceCoverage.metadata?.dataSource !== 'region_package' && !serviceCoverage.complete"
+                type="button" :disabled="coverageLoading" @click="loadCoverage(true)">在线补充查询</button>
+              <small v-if="serviceCoverage">服务半径为直线 {{ serviceCoverage.serviceRadiusMeters }} 米，含步行范围边缘附近的地点。实际步行距离取决于路网和入口。</small>
+              <p v-if="coverageSelection">{{ coverageDescription(coverageSelection, coverageCategory) }}</p>
             </aside>
             <div class="map-mode-controls"
               @pointerdown.stop @click.stop @dblclick.stop>
@@ -743,7 +759,7 @@ onUnmounted(() => {
                 :style="{ '--mode-index': mapModes.findIndex(mode => mode.id === mapMode), '--mode-count': mapModes.length }">
                 <span class="map-mode-indicator" aria-hidden="true"></span>
                 <button v-for="mode in mapModes" :key="mode.id" type="button" :title="`${mode.label}：${mode.description}`" :aria-label="mode.label"
-                  :aria-pressed="mapMode === mode.id" :class="{ active: mapMode === mode.id }"
+                  :disabled="mode.id === 'real'" :aria-pressed="mapMode === mode.id" :class="{ active: mapMode === mode.id }"
                   @click="switchMapMode(mode.id)">
                   <svg class="map-control-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                     stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -786,8 +802,9 @@ onUnmounted(() => {
           <div class="map-bottomline real-mode">
             <span v-if="mapMode === 'real'"><span class="line-signal"></span>{{ realAnalysisState === 'error' ? realAnalysisError : realAnalysisState === 'running' ? '正在计算步行范围，请稍候' : realAnalysisResult ? '步行范围和参考路线已显示' : realCandidate ? '已选起点 · 点击右上角计算步行范围' : '点击地图，选个出发点' }}</span>
             <span v-else-if="mapMode === 'synthetic'" role="status"><span class="line-signal"></span>{{ cppAnalysisState === 'error' ? cppAnalysisError : cppAnalysisState === 'running' ? '正在计算步行范围' : cppAnalysisState === 'enriching' ? '范围已显示 · 正在补充地点' : cppAnalysisResult ? '范围已显示 · 选中地点后点击导航' : cppCandidate ? '已选起点 · 可选择地点导航或计算步行范围' : '合成模拟 · 点击地图选个起点' }}</span>
-            <span><span class="line-signal"></span>{{ showBlindZones ? coverageStatus : '点击眼睛图标，查看三类服务覆盖' }}</span>
-            <span><a v-if="region.source?.provider === 'OpenStreetMap contributors'" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">区域轮廓与路网 © OpenStreetMap contributors · ODbL</a><template v-else>区域轮廓与路网：{{ region.source?.provider || '当前区域包' }}</template></span>
+            <span><span class="line-signal"></span>{{ showBlindZones ? coverageStatus : '点击眼睛图标，查看五类地点的服务覆盖' }}</span>
+            <span v-if="!osmRoads">区域轮廓与路网：{{ region.source?.provider || '当前区域包' }}</span>
+            <span v-if="osmRoads || osmPlaces"><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">{{ osmRoads && osmPlaces ? '区域轮廓、路网与区域包地点' : osmRoads ? '区域轮廓与路网' : '区域包地点' }} © OpenStreetMap contributors · ODbL</a></span>
           </div>
         </div>
       </section>

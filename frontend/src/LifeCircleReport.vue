@@ -18,6 +18,7 @@ const regionTitle = computed(() => String(props.region.name || '当前区域').r
 let countFrame;
 const placesReady = computed(() => props.state === 'complete' && props.origin && props.result);
 const places = computed(() => placesReady.value ? nearbyPlaces(props.result) : []);
+const hasOsmPlaces = computed(() => places.value.some(poi => poi.source === 'osm'));
 const hasPlaceCount = computed(() => placesReady.value &&
   (places.value.length > 0 || ['ready', 'partial'].includes(props.result?.poiInfo?.status)));
 const filtered = computed(() => placesReady.value ? nearbyPlaces(props.result, category.value, query.value) : []);
@@ -88,7 +89,7 @@ onUnmounted(() => cancelAnimationFrame(countFrame));
       <div><p>{{ regionTitle }}</p><h2>你的 15 分钟生活圈</h2></div>
       <div class="lcr-header-actions">
         <div class="lcr-mode-switch" role="group" aria-label="结果计算方式">
-          <button type="button" :aria-pressed="mode === 'real'" @click="emit('mode', 'real')">在线计算</button>
+          <button type="button" :aria-pressed="mode === 'real'" disabled title="在线计算暂未开放">在线计算</button>
           <button type="button" :aria-pressed="mode === 'synthetic'" @click="emit('mode', 'synthetic')">合成模拟</button>
         </div>
         <button class="lcr-map-button" type="button" @click="emit('map')">返回地图 <span aria-hidden="true">↑</span></button>
@@ -101,7 +102,7 @@ onUnmounted(() => cancelAnimationFrame(countFrame));
           <h3>{{ loading ? '正在看看，你能走到哪里。' : state === 'error' ? '这次没有算出来。' : '选一个起点，看看附近的生活。' }}</h3>
           <p role="status">{{ loading ? '范围和附近地点准备好后，会显示在这里。' : state === 'error' ? '回到地图，再试一次。' : origin ? '起点已经选好，回到地图点击“计算 15 分钟范围”。' : '先在地图上选点，再点击“计算 15 分钟范围”。' }}</p>
           <button v-if="!loading" class="lcr-primary-button" type="button" @click="emit('map')">{{ origin ? '回到地图计算' : '去地图选起点' }}</button>
-          <p class="lcr-empty-note">{{ mode === 'synthetic' ? '模拟结果仅供体验，实际出行请参考在线计算。' : '从当前位置出发，寻找身边的日常服务。' }}</p>
+          <p class="lcr-empty-note">{{ mode === 'synthetic' ? '模拟结果仅供体验，实际出行请以现场通行情况为准。' : '从当前位置出发，寻找身边的日常服务。' }}</p>
         </div>
         <div v-else :key="`${mode}-result`" class="lcr-results">
           <section class="lcr-overview" aria-label="步行范围结果">
@@ -157,7 +158,9 @@ onUnmounted(() => cancelAnimationFrame(countFrame));
                 <button v-if="filtered.length > limit" type="button" class="lcr-more" @click="limit += 8">查看更多地点 <span>{{ Math.min(limit, filtered.length) }} / {{ filtered.length }}</span></button>
               </div>
             </Transition>
-            <p class="lcr-result-note">{{ mode === 'synthetic' ? '模拟结果用于了解附近的步行范围，实际出行请参考在线计算。' : '地图内的地点不一定都能在 15 分钟内走到，请以具体路线时间为准。' }}</p>
+            <p class="lcr-result-note">{{ mode === 'synthetic' ? '模拟结果用于了解附近的步行范围，实际出行请以现场通行情况为准。' : '地图内的地点不一定都能在 15 分钟内走到，请以具体路线时间为准。' }}
+              <a v-if="hasOsmPlaces" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">地点数据 © OpenStreetMap contributors · ODbL</a>
+            </p>
           </section>
         </div>
       </Transition>

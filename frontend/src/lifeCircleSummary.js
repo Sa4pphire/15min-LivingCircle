@@ -1,12 +1,6 @@
-import { poiInfo, visiblePois } from './poiFacilities.js';
+import { poiCategoryStyles, poiInfo, visiblePois } from './poiFacilities.js';
 
-export const lifeCategories = [
-  { id: 'education', label: '学校', color: '#2f6e91' },
-  { id: 'healthcare', label: '医院', color: '#a53e50' },
-  { id: 'shopping', label: '商店', color: '#795d18' },
-  { id: 'public_service', label: '便民服务', color: '#68509b' },
-  { id: 'dining', label: '餐饮', color: '#b45f2f' },
-];
+export const lifeCategories = Object.entries(poiCategoryStyles).map(([id, style]) => ({ id, ...style }));
 
 const finitePoint = point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
 
@@ -73,5 +67,5 @@ export function serviceReminder(result) {
   const missing = new Set((result.blindZones?.features ?? []).flatMap(feature => feature.properties?.missingCategories ?? []));
   const names = lifeCategories.filter(category => missing.has(category.id)).map(category => category.label);
   if (!names.length) return null;
-  return `范围里有些地方，周边 1 公里内暂未找到${names.join('、')}。`;
+  return `步行范围内有些位置，直线 1 公里内暂未找到${names.join('、')}。`;
 }

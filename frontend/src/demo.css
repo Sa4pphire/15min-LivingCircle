@@ -83,10 +83,11 @@ h1, h2, p { margin-top: 0; }
   background: transparent; color: #456c60; padding: 8px; font-size: 14px; line-height: 20px; font-weight: 600;
   white-space: nowrap; cursor: pointer; transition: transform .3s cubic-bezier(.22, 1, .36, 1);
 }
-.map-mode-switch button:hover { color: #145e52; }
+.map-mode-switch button:disabled { color: #777; cursor: not-allowed; }
+.map-mode-switch button:not(:disabled):hover { color: #145e52; }
 .map-mode-switch button.active { color: #08796b; }
 .map-mode-switch button:focus-visible { outline: 2px solid #147d72; outline-offset: 3px; }
-.map-mode-switch button:active { transform: scale(.98); }
+.map-mode-switch button:not(:disabled):active { transform: scale(.98); }
 .map-round-control {
   position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center;
   width: 56px; height: 56px; padding: 8px; border: 0; border-radius: 9999px;

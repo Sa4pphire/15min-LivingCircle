@@ -1,4 +1,11 @@
-export const serviceLabels = { market: '市场', pharmacy: '药店', primary_school: '小学' };
+import { poiCategoryStyles } from './poiFacilities.js';
+
+export const serviceLabels = Object.fromEntries(
+  Object.entries(poiCategoryStyles).map(([key, style]) => [key, style.label]),
+);
+const categoryIds = Object.keys(serviceLabels);
+export const missingCountColors = ['#d2aa32', '#e39839', '#da763d', '#ca5851', '#aa3447'];
+const unknownColor = '#7b878b';
 
 export async function requestServiceCoverage(context, { online = false, signal } = {}) {
   const path = context.mode === 'real' ? 'sampled-analyses' : 'analyses';
@@ -10,24 +17,35 @@ export async function requestServiceCoverage(context, { online = false, signal }
   return payload;
 }
 
-export function coverageFeatures(coverage, category = 'all', estimate = false) {
-  if (!coverage) return [];
-  if (!coverage.complete && !(estimate && coverage.canEstimate)) {
-    return [{ type: 'Feature', geometry: coverage.domain,
-      properties: { unknown: true, missingCategories: [], confidence: 'unknown' } }];
-  }
-  const layer = coverage.complete ? coverage.assessed : coverage.estimated;
-  return (layer?.features ?? []).filter(feature => category === 'all'
-    || feature.properties.missingCategories.includes(category));
+export function coverageView(coverage, category = 'all', estimate = false) {
+  if (!coverage) return null;
+  const selected = category === 'all' ? categoryIds : [category];
+  const estimated = estimate && coverage.canEstimate
+    && selected.some(key => !coverage.categoryCompleteness[key]);
+  const layer = estimated ? coverage.estimated : coverage.assessed;
+  const included = selected.filter(key => layer.properties.assessedCategoryIds.includes(key));
+  const unknown = selected.filter(key => !included.includes(key));
+  const features = included.length ? layer.features.filter(feature =>
+    category === 'all' || feature.properties.missingCategories.includes(category))
+    : [{ type: 'Feature', geometry: coverage.domain, properties: {
+      unknown: true, unknownCategories: unknown, missingCategories: [], confidence: 'unknown',
+    } }];
+  return { features, included, unknown, estimated };
 }
 
 export function coverageColor(properties, category = 'all') {
-  if (properties.unknown) return '#7b878b';
-  if (category !== 'all') return { market: '#b78b19', pharmacy: '#377eac', primary_school: '#8764b0' }[category];
-  return ({ 1: '#d2aa32', 2: '#e48636', 3: '#d3484a' })[properties.missingCategories?.length] || '#7b878b';
+  if (properties.unknown) return unknownColor;
+  if (category !== 'all') return poiCategoryStyles[category].color;
+  return missingCountColors[properties.missingCategories.length - 1] ?? unknownColor;
 }
 
-export function coverageDescription(properties) {
-  if (properties.unknown) return '数据不足，无法判定服务缺失；灰色不代表盲区。';
-  return `缺少：${properties.missingCategories.map(key => serviceLabels[key]).join('、')}；直线 1 公里覆盖；${properties.confidence === 'estimate' ? '现有地点估算，清单不完整' : '检索分页已完成，设施清单仍未经实地核实'}。`;
+export function coverageDescription(properties, category = 'all') {
+  if (properties.unknown) {
+    const labels = properties.unknownCategories.map(key => serviceLabels[key]).join('、');
+    return `${labels}数据不足，此处覆盖情况待核实。`;
+  }
+  const missing = category === 'all' ? properties.missingCategories : [category];
+  const labels = missing.map(key => serviceLabels[key]).join('、');
+  return `此处在${labels}的服务半径外。${properties.confidence === 'estimate'
+    ? '根据已收录点位估算。' : '依据已完成查询的点位计算。'}`;
 }

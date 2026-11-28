@@ -19,6 +19,7 @@
 .lcr-header-actions { display: flex; align-items: center; gap: 18px; }
 .lcr-mode-switch { display: flex; padding: 4px; border-radius: 999px; background: #e2ece5; }
 .lcr-mode-switch button { border: 0; padding: 10px 16px; border-radius: 999px; background: transparent; color: #567665; font-size: 12px; cursor: pointer; transition: background .2s ease, color .2s ease; white-space: nowrap; }
+.lcr-mode-switch button:disabled { color: #777; cursor: not-allowed; }
 .lcr-mode-switch button[aria-pressed=true] { background: #123c36; color: #f1fbf4; }
 .lcr-map-button { border: 0; background: transparent; color: #287965; font-size: 13px; padding: 10px 0 10px 10px; cursor: pointer; white-space: nowrap; }
 .lcr-map-button span { margin-left: 8px; }
