@@ -13,6 +13,21 @@ CATEGORIES = {
 DEFAULT_RANKS = {"education": 1, "healthcare": 1, "public_service": 1,
                  "shopping": 2, "dining": 3}
 
+DEFAULT_SERVICE_RADIUS_METERS = 1000
+
+
+def coverage_category_completeness(info):
+    """A complete search can support a radius-based gap for that category."""
+    complete = dict.fromkeys(CATEGORIES, False)
+    if info.get('stalePages') or info.get('status') == 'unavailable':
+        return complete
+    for row in info.get('categories', []):
+        key = row['category']
+        if key in complete:
+            complete[key] = (row.get('paginationComplete') is True and
+                             not row.get('error') and not row.get('discardedCount'))
+    return complete
+
 
 def poi_rank(item):
     """Lower ranks appear earlier; derive defaults before filtering categories."""

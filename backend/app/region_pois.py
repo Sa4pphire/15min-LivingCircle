@@ -11,6 +11,12 @@ from .poi_categories import CATEGORIES, cached_categories, poi_rank
 METERS_PER_DEGREE = 111320.0
 
 
+def poi_facility_id(uid, source='baidu'):
+    """Keep provider-qualified inventory IDs when binding an engine facility."""
+    prefix = source + ':'
+    return uid if uid.startswith(prefix) else prefix + uid
+
+
 def _point(value, *, geographic=False):
     return (isinstance(value, list) and len(value) == 2 and
             all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in value) and
@@ -246,12 +252,20 @@ def search_poi_snapshot(document, metadata, center, radius, category_ids, *,
         record['rank'] = poi_rank(source)
         record['categories'], record['category'] = categories, categories[0]
         records.append(record)
-    info = {'status': 'partial', 'provider': 'baidu_place_v2', 'dataSource': 'region_package',
+    snapshot_source = document.get('source')
+    provider = snapshot_source.get('provider', 'region_package') if isinstance(snapshot_source, dict) else 'region_package'
+    if provider == 'Baidu Place API':
+        provider = 'baidu_place_v2'
+    info = {'status': 'partial', 'provider': provider, 'dataSource': 'region_package',
             'cacheBackend': 'region_pois_json', 'regionId': metadata['regionId'],
             'snapshotCreatedAt': document.get('createdAt'), 'candidateCount': len(records),
             'snapshotCount': len(document['items']), 'cacheOnly': True, 'apiRequests': 0,
             'cacheHits': 1, 'cacheMisses': 0, 'stalePages': 0, 'refreshRequired': False,
             'inventoryVerified': False, 'accessVerified': False,
             'categories': [{'category': key, 'paginationComplete': False,
-                            'error': '区域包包含已缓存地点，清单未经完整性核实'} for key in order]}
+                            'error': '区域包地点清单未经完整性核实'} for key in order]}
+    if isinstance(document.get('categoryCounts'), dict):
+        # SQL loads only matching rows, but the snapshot header holds region-wide counts.
+        info['snapshotCategoryCounts'] = {key: document['categoryCounts'][key] for key in order
+                                          if type(document['categoryCounts'].get(key)) is int}
     return records, info

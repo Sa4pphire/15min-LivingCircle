@@ -7,7 +7,7 @@ from typing import Any
 from .baidu.client import BaiduClient
 from .baidu.errors import BaiduApiError
 from .pois import CATEGORIES, PoiService
-from .poi_categories import poi_rank
+from .poi_categories import DEFAULT_SERVICE_RADIUS_METERS, coverage_category_completeness, poi_rank
 from .region_access import resolve_region
 from .blind_zone_coverage import build_blind_zone_coverage, local_geometry_to_bd09
 from .representative_routes import collect_representative_routes
@@ -31,34 +31,41 @@ async def _collect_rule_pois(client, center, radius, geometry, *, region_id=None
     points = [point for polygon in geometry.get('coordinates', []) for ring in polygon for point in ring]
     bounds = None
     if points:
-        pad_y = 1000 / 111_320.0
+        pad_y = DEFAULT_SERVICE_RADIUS_METERS / 111_320.0
         pad_x = pad_y / math.cos(math.radians(center.lat))
         bounds = [min(p[0] for p in points) - pad_x, min(p[1] for p in points) - pad_y,
                   max(p[0] for p in points) + pad_x, max(p[1] for p in points) + pad_y]
     records, info = await service.search(center, radius, CATEGORIES, bounds=bounds)
+    bundled = info.get('dataSource') == 'region_package'
     project = None
-    try:
-        graph = region.graph_store.header if region.storage_backend == 'mysql' else await asyncio.to_thread(region.graph)
-        key = 'originWgs84' if 'originWgs84' in graph else 'originBd09'
-        project, alignment = await service.frame({'coordType': 'wgs84ll' if key == 'originWgs84' else 'bd09ll',
-                                                  'regionId': region.manifest['id'],
-                                                  'packageVersionId': (region.storage_version if region.storage_backend == 'mysql'
-                                                                       else region.data_version),
-                                                  key: graph[key]}, cache_only=True)
-        info['alignment'] = alignment
-    except (BaiduApiError, OSError, ValueError, KeyError):
-        info['alignment'] = 'unavailable'
+    if bundled:
+        info['alignment'] = 'region_package_local_meters'
+    else:
+        try:
+            graph = region.graph_store.header if region.storage_backend == 'mysql' else await asyncio.to_thread(region.graph)
+            key = 'originWgs84' if 'originWgs84' in graph else 'originBd09'
+            project, alignment = await service.frame({'coordType': 'wgs84ll' if key == 'originWgs84' else 'bd09ll',
+                                                      'regionId': region.manifest['id'],
+                                                      'packageVersionId': (region.storage_version if region.storage_backend == 'mysql'
+                                                                           else region.data_version),
+                                                      key: graph[key]}, cache_only=True)
+            info['alignment'] = alignment
+        except (BaiduApiError, OSError, ValueError, KeyError):
+            info['alignment'] = 'unavailable'
     features = []
     for record in records:
         point = [record['lng'], record['lat']]
+        local = record.get('localPointMeters')
+        if not bundled:
+            local = project(point) if project else None
         categories = record.get('categories') or [record['category']]
         features.append({'type': 'Feature', 'geometry': {'type': 'Point', 'coordinates': point},
                          'properties': {'id': record['uid'], 'uid': record['uid'], 'name': record['name'],
                                         'address': record['address'], 'category': record['category'],
                                         'categories': categories, 'categoryLabel': CATEGORIES[record['category']]['label'],
                                         'rank': poi_rank(record),
-                                        'tag': record.get('tag', ''), 'source': 'baidu', 'coordType': 'bd09ll',
-                                        'localPointMeters': project(point) if project else None,
+                                        'tag': record.get('tag', ''), 'source': record.get('source', 'baidu'), 'coordType': 'bd09ll',
+                                        'localPointMeters': local,
                                         'modelReachable': None, 'modelTravelTimeSeconds': None,
                                         'accessStatus': 'unverified_access', 'accessVerified': False}})
     return features, {**info, 'inventoryVerified': False, 'accessVerified': False}
@@ -99,7 +106,7 @@ async def run_sampled_analysis(
     # 多取一个服务半径，才能判断圈边附近是否有圈外 POI 覆盖；
     # 查询范围随本次等时圈变化，避免整片区域消耗分页和请求预算。
     isochrone_radius = isochrone_search_radius_meters(result["isochroneMeters"])
-    search_radius = isochrone_radius + 1000 if isochrone_radius else 0
+    search_radius = isochrone_radius + DEFAULT_SERVICE_RADIUS_METERS if isochrone_radius else 0
     if isochrone_radius:
         candidates, poi_info = await _collect_rule_pois(
             client, CenterPoint(lng=bd09_center[0], lat=bd09_center[1], coordType='bd09ll'),
@@ -140,26 +147,20 @@ async def run_sampled_analysis(
                                'queriedCount': sum(key in f['properties']['categories'] for f in candidate_features),
                                'insideDisplayCount': sum(key in f['properties']['categories'] for f in inside_features),
                                'modelReachableCount': 0, 'inventoryStatus': 'incomplete'} for key, config in CATEGORIES.items()]
-    result['poiCategoryStatus'] = {item['category']: 'complete'
-                                  if item['paginationComplete'] and not item.get('discardedCount', 0)
-                                  and not item.get('error') else 'partial'
-                                  for item in poi_info.get('categories', [])}
-    result['poiWarnings'] = [] if poi_info['status'] == 'ready' else ['BAIDU_POI_DATA_PARTIAL_OR_UNAVAILABLE']
+    complete = coverage_category_completeness(poi_info)
+    result['poiCategoryStatus'] = {key: 'complete' if value else 'partial' for key, value in complete.items()}
+    prefix = 'REGION' if poi_info.get('dataSource') == 'region_package' and poi_info.get('provider') != 'baidu_place_v2' else 'BAIDU'
+    result['poiWarnings'] = [] if poi_info['status'] == 'ready' else [prefix + '_POI_DATA_PARTIAL_OR_UNAVAILABLE']
     result['poiPartial'] = poi_info['status'] != 'ready'
     result["poiSearchRadiusMeters"] = search_radius
     result["poiCandidateCount"] = len(candidate_features)
-    inventory_complete = (
-        poi_info['status'] == 'ready'
-        and all(result['poiCategoryStatus'].get(category) == 'complete' for category in CATEGORIES)
-    )
     blind_zones = build_blind_zone_coverage(
         result["isochroneMeters"],
         candidate_features,
         bd09_center,
         category_ids=CATEGORIES,
-        inventory_complete=inventory_complete,
-        category_completeness={category: result['poiCategoryStatus'].get(category) == 'complete'
-                               for category in CATEGORIES},
+        inventory_complete=all(complete.values()),
+        category_completeness=complete,
     )
     if poi_info['status'] == 'unavailable':
         blind_zones['features'] = []
@@ -202,8 +203,7 @@ async def run_sampled_analysis(
         "lat": bd09_center[1],
         "coordType": "bd09ll",
     }
-    if region_id:
-        result['regionId'] = region_id
+    result['regionId'] = region.manifest['id']
     result['packageVersionId'] = region.storage_version if region.storage_backend == 'mysql' else region.data_version
 
     return result

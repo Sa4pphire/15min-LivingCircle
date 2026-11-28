@@ -877,9 +877,17 @@ async def _service_coverage(store, mode, analysis_id, revision, online):
         if not online and key in _coverage_cache:
             _coverage_cache.move_to_end(key)
             return _coverage_cache[key]
+        fixed_context = None
+        graph_id = report.get('metadata', {}).get('graphId')
+        if graph_id is not None:
+            if _fixed_graph_context is None or _fixed_graph_context.graph_id != graph_id:
+                raise HTTPException(409, detail={'message': '本次分析的固定路网已更新，请重新计算步行范围。'})
+            fixed_context = _fixed_graph_context
         client = BaiduClient(cache_enabled=True)
         try:
-            result = await collect_service_coverage(client, report, online=online)
+            result = await collect_service_coverage(client, report, online=online, fixed_context=fixed_context)
+        except (RegionVersionUnavailable, RegionStoreError, ProviderCacheUnavailable):
+            raise
         except (BaiduApiError, OSError, sqlite3.Error, TimeoutError, ValueError, KeyError) as exc:
             raise HTTPException(503, detail={'message': '服务覆盖数据暂不可用：' + str(exc)}) from exc
         finally:

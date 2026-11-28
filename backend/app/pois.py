@@ -18,7 +18,7 @@ from .poi_search import search_tiles
 from .local_alignment import load_grid_frame
 from .walking_types import is_walkway, is_shared_walkway, is_separated_walkway
 from .poi_categories import CATEGORIES, poi_rank
-from .region_pois import search_region_pois
+from .region_pois import poi_facility_id, search_region_pois
 
 
 GRID_METERS = 500
@@ -222,14 +222,24 @@ async def enrich_engine_pois(payload: dict, metadata: dict, center: CenterPoint,
                                                               payload["walkingSpeedMetersPerSecond"]), CATEGORIES,
                                              refresh=refresh, bounds=bounds, cache_only=cache_only)
         if records:
-            project, alignment = await asyncio.wait_for(service.frame(metadata, cache_only=cache_only), timeout=5)
-            info["alignment"] = alignment
-            index = AccessIndex(payload["edges"], max(0, min(5, settings.poi_snap_meters)))
+            bundled = info.get("dataSource") == "region_package"
+            has_navigation_points = any("navigationPoint" in record for record in records)
+            project = None
+            if not bundled or has_navigation_points:
+                project, alignment = await asyncio.wait_for(service.frame(metadata, cache_only=cache_only), timeout=5)
+                info["alignment"] = alignment
+            else:
+                info["alignment"] = "region_package_local_meters"
+            index = None
+            if has_navigation_points:
+                index = AccessIndex(payload["edges"], max(0, min(5, settings.poi_snap_meters)))
             facilities = list(payload.get("facilities", []))
             existing = {item["id"] for item in facilities}
             for record in records:
-                record["localPointMeters"] = project([record["lng"], record["lat"]])
-                record["engineId"] = "baidu:" + record["uid"]
+                source = record.get("source", "baidu")
+                if not bundled:
+                    record["localPointMeters"] = project([record["lng"], record["lat"]])
+                record["engineId"] = poi_facility_id(record["uid"], source)
                 if record["localPointMeters"] is None:
                     record["accessStatus"] = "coordinate_alignment_outside_grid"
                     continue
@@ -248,8 +258,8 @@ async def enrich_engine_pois(payload: dict, metadata: dict, center: CenterPoint,
                     record["accessEdgeId"] = edge["id"]
                     if record["engineId"] not in existing:
                         facilities.append({"id": record["engineId"], "category": record["category"],
-                                           "name": record["name"], "source": "baidu", "accessVerified": False,
-                                           "entrances": [{"id": "baidu_navigation_point", "accessEdgeId": edge["id"],
+                                           "name": record["name"], "source": source, "accessVerified": False,
+                                           "entrances": [{"id": source + "_navigation_point", "accessEdgeId": edge["id"],
                                                           "streetAccessPointMeters": point}]})
                         existing.add(record["engineId"])
             payload["facilities"] = facilities
@@ -300,7 +310,7 @@ def add_poi_result(report: dict, engine_result: dict, metadata: dict):
                                         "matchedKeywords": record.get("matchedKeywords", []),
                                         "tag": record.get("tag", ""),
                                         "categoryLabel": CATEGORIES[record["category"]]["label"],
-                                        "source": "baidu", "coordType": "bd09ll", "localPointMeters": point,
+                                        "source": record.get("source", "baidu"), "coordType": "bd09ll", "localPointMeters": point,
                                         "insideDisplayPolygon": inside, "nearReachableWalkway": near,
                                         "accessStatus": record.get("accessStatus", "coordinate_alignment_unavailable"),
                                         "accessVerified": False,
@@ -317,7 +327,9 @@ def add_poi_result(report: dict, engine_result: dict, metadata: dict):
     report["poiFacilities"] = {"type": "FeatureCollection", "coordType": "bd09ll", "features": features}
     report["poiCategories"] = summary
     report["metadata"]["poi"] = metadata["poi"]
-    report["warnings"].append("BAIDU_POI_INVENTORY_AND_ACCESSES_UNVERIFIED")
+    info = metadata["poi"]
+    prefix = "REGION" if info.get("dataSource") == "region_package" and info.get("provider") != "baidu_place_v2" else "BAIDU"
+    report["warnings"].append(prefix + "_POI_INVENTORY_AND_ACCESSES_UNVERIFIED")
     if metadata["poi"]["status"] != "ready":
-        report["warnings"].append("BAIDU_POI_DATA_PARTIAL_OR_UNAVAILABLE")
+        report["warnings"].append(prefix + "_POI_DATA_PARTIAL_OR_UNAVAILABLE")
     return report

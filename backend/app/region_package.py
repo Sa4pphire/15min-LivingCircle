@@ -176,6 +176,7 @@ class RegionPackage:
                 'boundsMeters': bounds, 'selectionSource': 'network-path-extent',
                 'nodeCount': description['nodeCount'], 'edgeCount': description['edgeCount'],
                 'poiCount': len(pois['items']) if pois is not None else 0,
+                'poiSource': (pois or {}).get('source'),
                 'poiDataSource': 'region_package' if pois is not None else 'runtime_cache',
                 'poiQueryUrl': version_base + '/pois',
                 'assets': assets,

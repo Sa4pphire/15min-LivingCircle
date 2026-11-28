@@ -10,6 +10,7 @@ from shapely import make_valid
 from shapely.geometry import GeometryCollection, Point, mapping, shape
 from shapely.ops import unary_union
 
+from .poi_categories import DEFAULT_SERVICE_RADIUS_METERS
 from .sampled_geometry import METERS_PER_DEGREE, local_point_to_bd09
 
 
@@ -45,7 +46,7 @@ def _polygonal(geometry):
 
 
 def build_blind_zone_coverage(geometry, facilities, origin, *, category_ids,
-                            service_radius_meters=1000.0, inventory_complete=True,
+                            service_radius_meters=DEFAULT_SERVICE_RADIUS_METERS, inventory_complete=True,
                             category_completeness=None, min_zone_area_m2=100.0):
     """Split existing regions once per category instead of enumerating subsets.
 
