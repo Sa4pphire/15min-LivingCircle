@@ -1,6 +1,7 @@
 """Full-input and request-only v2 JSON codecs, independent of transport."""
 
 import json
+import os
 from typing import Any
 
 from .engine_errors import EngineError
@@ -60,6 +61,19 @@ def encode_analysis_request(payload: dict[str, Any]) -> bytes:
     return _encode_input(payload)
 
 
+def _exit_error(returncode: int | None, stderr: bytes) -> EngineError:
+    detail = stderr.decode("utf-8", errors="replace").strip()[:300]
+    status = str(returncode)
+    if os.name == 'nt' and isinstance(returncode, int):
+        native_status = returncode & 0xffffffff
+        if native_status >= 0x80000000:
+            status += f" / 0x{native_status:08X}"
+            if native_status == 0xC0000005:
+                detail = "原生访问冲突" + (f"：{detail}" if detail else "")
+    return EngineError(f"C++ 引擎异常退出（{status}）：{detail}",
+                       code="ENGINE_EXIT_ERROR")
+
+
 def decode_engine_result(stdout: bytes, *, returncode: int | None = 0,
                          stderr: bytes = b"") -> dict[str, Any]:
     try:
@@ -67,8 +81,7 @@ def decode_engine_result(stdout: bytes, *, returncode: int | None = 0,
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         detail = stderr.decode("utf-8", errors="replace").strip()[:300]
         if returncode != 0:
-            raise EngineError(f"C++ 引擎异常退出（{returncode}）：{detail}",
-                              code="ENGINE_EXIT_ERROR") from exc
+            raise _exit_error(returncode, stderr) from exc
         raise EngineError(f"C++ 引擎返回了无效 JSON：{detail}",
                           code="ENGINE_PROTOCOL_ERROR") from exc
     if not isinstance(response, dict) or response.get("schemaVersion") != 2:
@@ -84,9 +97,7 @@ def decode_engine_result(stdout: bytes, *, returncode: int | None = 0,
     if response.get("success") is not True:
         raise EngineError("C++ 引擎缺少有效的成功标记", code="ENGINE_PROTOCOL_ERROR")
     if returncode != 0:
-        detail = stderr.decode("utf-8", errors="replace").strip()[:300]
-        raise EngineError(f"C++ 引擎异常退出（{returncode}）：{detail}",
-                          code="ENGINE_EXIT_ERROR")
+        raise _exit_error(returncode, stderr)
     if not isinstance(response.get("result"), dict):
         raise EngineError("C++ 引擎缺少结果对象", code="ENGINE_PROTOCOL_ERROR")
     diagnostics = response["result"].setdefault("diagnostics", {})

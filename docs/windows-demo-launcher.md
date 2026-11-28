@@ -41,11 +41,12 @@ python -m venv .venv
 npm.cmd --prefix frontend ci
 ```
 
-引擎缺失或默认 CLI 源码、头文件、构建配置、启动脚本比可执行文件新时，启动器自动构建。优先使用 PATH 中的 CMake；
-PATH 中没有时，通过 Visual Studio Installer 的 `vswhere.exe` 查找同时安装了 C++ 工具链与 CMake 组件的
-Visual Studio 2022（包括 Build Tools），使用其自带 CMake，并明确选择该安装实例的 VS 2022 x64 生成器。
+引擎缺失或默认 CLI 源码、头文件、构建配置、启动脚本比可执行文件新时，启动器自动构建。通过 Visual Studio Installer 的
+`vswhere.exe` 查找同时安装了 C++ 工具链与 CMake 组件的稳定版 Visual Studio（包括 Build Tools），优先选择 VS 2026，
+其次选择 VS 2022，使用选中实例的自带 CMake，并明确选择对应的 `Visual Studio 18 2026` 或 `Visual Studio 17 2022` x64 生成器。
 这支持安装在其他盘符的 Visual Studio，无需修改系统 PATH。控制台会打印实际使用的 CMake 路径。
-默认命令行引擎（CLI）无额外链接依赖，两种途径都找不到 CMake 时才使用 PATH 中的 MinGW `g++` 直接编译。
+没有上述可用 VS 实例时才使用 PATH 中的 CMake；仍找不到 CMake 时使用 PATH 中的 MinGW `g++` 直接编译。
+VS 2026 生成器需要 CMake 4.2 或更新版本，因此切换时也使用该实例自带的新 CMake。默认命令行引擎（CLI）无额外链接依赖。
 MinGW 路径使用显式源码清单，对应 CMake 的 `isochrone_geometry`、`isochrone_core`、
 `isochrone_json` 和 `isochrone_engine` 四个目标，包含独立导航的 `route.cpp`；增加默认引擎源文件时需同步维护清单。
 可选的 `graph_snapshot_loader.cpp` 不参与此路径，它的 OpenSSL 依赖只属于显式启用的
@@ -58,6 +59,9 @@ MinGW 回退分支中，GCC 10 及以上使用 `-std=c++20`，更旧版本使用
 保留项目 C++20 配置。该修正仅完成安装元数据查询和源码静态审阅，尚未执行本轮构建或启动验收。
 编译产物放在已忽略的
 `cpp-engine/build/demo-launcher/`，不覆盖手工构建的引擎或其 CMake 缓存。
+VS 2026 使用独立的 `<Debug或Release>/cmake-vs18/` 目录，保留原来的 `cmake/` 缓存；选择 VS 2026 后，
+自动复用仅限新目录的引擎，避免旧工具链产物使切换失效。显式设置的 `CPP_ENGINE_PATH` 仍按原有行为加入候选，
+同样接受配置、健康信息和源码时间检查；`-BuildEngine` 仍强制使用所选工具链构建。
 还会用局部实验契约检查 `localGrayZones`，不会只凭 `--health` 认为旧引擎兼容。
 
 强制重编译并重启：
@@ -230,3 +234,23 @@ start-demo.bat check
 `check` 不启动数据库或应用，也不自动编译；配置需要 MySQL 时检查已有数据库，未就绪会失败。引擎过期时提示通过 `start` 或 `restart -BuildEngine` 构建。
 
 2026-11-10 增加数据库启动联动、显式管理动作和 MySQL 模式预检查，仅完成源码与差异静态审阅。本轮没有执行本页任何启动、检查、构建、测试、建表、回填或导入命令；实际服务启停、数据库就绪和数据准备结果仍待运行验收。
+
+### 2026-11-15 局部实验超时与原生崩溃诊断
+
+启动日志`demo-backend-20261115-154916-248.err.log`中，普通分析完成，随后局部实验在约25.04秒后返回`ENGINE_TIMEOUT`。Application事件1000在15:49:24记录同一启动器路径下的`isochrone_engine.exe`发生`0xC0000005`访问冲突；15:49:51的WER事件1001为BEX64。故障报告只有Report.wer，临时minidump已不存在。这证明该时段存在原生进程崩溃，不能仅按算法慢解释超时；WER处理延迟退出是本次时间线支持的解释，原始崩溃栈及具体触发原因尚未恢复。
+
+本轮经用户明确授权做隔离排查。按现有启动预检重新生成新江湾城同一起点请求（6668节点／7463边，0设施／0类别），原Debug程序同步和异步调用均在约0.74秒完成；隔离ASGI进程按原顺序执行两类请求也成功。因此没有通过修改Dijkstra、重试或提高超时来掩盖问题。
+
+代码修正限定于错误处理：Windows CLI入口设置本进程的`SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX`，避免后台子进程等待错误报告交互；异常退出仍是失败，Python保留`ENGINE_EXIT_ERROR`并显示十六进制Windows状态，`0xC0000005`附访问冲突说明。设置不改变机器级策略，但会抑制该CLI进程自身的WER自动报告；若需后续原生崩溃栈，应使用受控调试器抓取。启动器从HTTP响应原始字节按UTF-8解析JSON，解决PowerShell 5.1对无charset的中文错误解码错误。
+
+针对性结果：17项Python异常退出／取消清理回归通过；Windows PowerShell 5.1对临时本地响应的UTF-8 GET／POST及脚本解析通过；C++局部实验测试程序退出0；修正CLI的受控访问冲突约0.115秒返回`ENGINE_EXIT_ERROR / 0xC0000005`；修正后隔离ASGI普通分析与局部实验均完成，局部任务日志总耗时约0.794秒。上述是单次功能证据，不是性能对照或稳定性结论。
+
+完整独立Debug构建两次遇到`CL.exe`退出`-1073741819`：第一次在geometry目标，第二次geometry完成后在core目标。随后仅编译修改后的CLI入口与验收程序，链接原启动器目录中未改动算法对应的既有Debug库，构建及上述功能检查成功；不能将此表述为全量源码重建通过。原生引擎访问冲突及工具链不稳定的根因仍未解决，不能据此确认硬件或某行算法代码有故障。
+
+证据与隔离产物位于`F:/OSChina/tmp/local-timeout-20261115`，包括`windows-crash-events.json`、`request.json`、`api-sequence.json`、`api-fixed.json`、`controlled-native-crash.json`、`artifact-hashes.json`与修正CLI。未替换现有引擎、重启服务、调用百度、压测或修改系统设置。后续启动器会按源码时间检查并尝试重建，完整构建可能仍受本次编译器异常影响。
+
+### 2026-11-15 VS 2026 工具链切换
+
+为配合安装新版 MSVC，启动器增加稳定版 VS 2026 优先、VS 2022 回退，并将 VS 2026 的缓存和自动复用产物放在独立的 `cmake-vs18` 目录。仅安装新工具链时，旧启动器仍会因版本范围和生成器设置选择 VS 2022；本次修改使后续启动能够选择新实例。本次启动器适配只完成源码与差异静态审阅，未执行启动器、编译、测试或应用启动，尚不能确认新版工具链已消除此前的访问冲突。
+
+本机安装登记已确认 VS 2026 Build Tools `18.12.0`，路径为 `F:/DevTools/VS2026/BuildTools`；默认工具集目录 `14.52.37025`，`cl.exe` 文件版本 `19.52.37029.0`，自带 CMake `4.3.1-msvc1`。带 C++ 与 CMake 组件筛选的 `vswhere` 能发现该实例。安装器返回 `3010`（成功、需要重启），未自动重启；安装记录位于 `F:/OSChina/tmp/msvc-install-20261115`。这些是安装元数据和文件版本核对，不代表项目已经重新构建或通过运行验收。

@@ -73,7 +73,15 @@ function Invoke-ApiJson([string]$uri, [string]$method = 'Get', $body = $null) {
         $options.Body = [System.Text.Encoding]::UTF8.GetBytes(
             ($body | ConvertTo-Json -Depth 12 -Compress))
     }
-    try { return Invoke-RestMethod @options }
+    try {
+        # FastAPI JSON uses UTF-8, including when Content-Type has no charset.
+        # Windows PowerShell 5.1 otherwise decodes Chinese errors as ANSI.
+        $response = Invoke-WebRequest @options -UseBasicParsing
+        $response.RawContentStream.Position = 0
+        $reader = [System.IO.StreamReader]::new($response.RawContentStream, [System.Text.Encoding]::UTF8, $true)
+        try { return ($reader.ReadToEnd() | ConvertFrom-Json) }
+        finally { $reader.Dispose() }
+    }
     catch {
         $detail = $_.ErrorDetails.Message
         if (-not $detail) { $detail = $_.Exception.Message }
@@ -344,14 +352,53 @@ function Resolve-Engine {
     )
     $latestSource = ($sources | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
     $buildRoot = Join-Path $repoRoot "cpp-engine/build/demo-launcher/$EngineConfiguration"
-    $candidatePaths = @(
-        (Join-Path $repoRoot "cpp-engine/build/walkway/$EngineConfiguration/isochrone_engine.exe"),
-        (Join-Path $repoRoot "cpp-engine/build/poi-route/$EngineConfiguration/isochrone_engine.exe"),
-        (Join-Path $buildRoot 'isochrone_engine.exe'),
-        (Join-Path $buildRoot 'cmake/isochrone_engine.exe'),
-        (Join-Path $buildRoot "cmake/$EngineConfiguration/isochrone_engine.exe"),
-        (Join-Path $repoRoot "cpp-engine/build/$EngineConfiguration/isochrone_engine.exe")
-    )
+    $cmakeBuild = Join-Path $buildRoot 'cmake'
+    $cmakePath = $null
+    $cmakeGeneratorArguments = @()
+    $vsMajorVersion = $null
+    # Prefer the newest supported stable VS instance and its matching CMake.
+    # Select it before considering old binaries, so installing VS 2026 takes effect.
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        foreach ($vsMajor in @(18, 17)) {
+            $versionRange = if ($vsMajor -eq 18) { '[18.0,19.0)' } else { '[17.0,18.0)' }
+            $vsInstallations = @(& $vswhere -latest -version $versionRange -products '*' -requires `
+                Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath)
+            if ($LASTEXITCODE -ne 0 -or $vsInstallations.Count -eq 0) { continue }
+            $vsInstallation = $vsInstallations[0].Trim()
+            $bundledCmake = Join-Path $vsInstallation 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
+            if (-not (Test-Path -LiteralPath $bundledCmake -PathType Leaf)) { continue }
+            $vsMajorVersion = $vsMajor
+            $cmakePath = $bundledCmake
+            $generator = if ($vsMajor -eq 18) { 'Visual Studio 18 2026' } else { 'Visual Studio 17 2022' }
+            $cmakeGeneratorArguments = @('-G', $generator, '-A', 'x64',
+                "-DCMAKE_GENERATOR_INSTANCE=$vsInstallation")
+            if ($vsMajor -eq 18) { $cmakeBuild = Join-Path $buildRoot 'cmake-vs18' }
+            break
+        }
+    }
+    if (-not $cmakePath) {
+        $cmake = Get-Command cmake -ErrorAction SilentlyContinue
+        if ($cmake) { $cmakePath = $cmake.Source }
+    }
+    if ($vsMajorVersion -eq 18) {
+        # Keep VS 2022 caches and binaries intact; only reuse this toolchain's output.
+        $candidatePaths = @(
+            (Join-Path $cmakeBuild 'isochrone_engine.exe'),
+            (Join-Path $cmakeBuild "$EngineConfiguration/isochrone_engine.exe")
+        )
+    } else {
+        $candidatePaths = @(
+            (Join-Path $repoRoot "cpp-engine/build/walkway/$EngineConfiguration/isochrone_engine.exe"),
+            (Join-Path $repoRoot "cpp-engine/build/poi-route/$EngineConfiguration/isochrone_engine.exe"),
+            (Join-Path $buildRoot 'isochrone_engine.exe'),
+            (Join-Path $cmakeBuild 'isochrone_engine.exe'),
+            (Join-Path $cmakeBuild "$EngineConfiguration/isochrone_engine.exe"),
+            (Join-Path $repoRoot "cpp-engine/build/$EngineConfiguration/isochrone_engine.exe")
+        )
+    }
+    # An explicitly configured engine remains a candidate, subject to the same checks.
     if ($env:CPP_ENGINE_PATH) { $candidatePaths += Get-FullRepoPath $env:CPP_ENGINE_PATH }
     $candidate = $candidatePaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
         Where-Object {
@@ -367,30 +414,7 @@ function Resolve-Engine {
     }
     if ($Action -eq 'check') { throw 'Engine is missing or out of date. Run start to rebuild it.' }
     New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
-    $cmake = Get-Command cmake -ErrorAction SilentlyContinue
-    $cmakePath = if ($cmake) { $cmake.Source } else { $null }
-    $cmakeGeneratorArguments = @()
-    if (-not $cmakePath) {
-        # VS Build Tools can be installed outside Program Files without putting
-        # its bundled CMake on PATH. Query the installer before falling back to GCC.
-        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
-            $vsInstallations = @(& $vswhere -latest -version '[17.0,18.0)' -products '*' -requires `
-                Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-                Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath)
-            if ($LASTEXITCODE -eq 0 -and $vsInstallations.Count -gt 0) {
-                $vsInstallation = $vsInstallations[0].Trim()
-                $bundledCmake = Join-Path $vsInstallation 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
-                if (Test-Path -LiteralPath $bundledCmake -PathType Leaf) {
-                    $cmakePath = $bundledCmake
-                    $cmakeGeneratorArguments = @('-G', 'Visual Studio 17 2022', '-A', 'x64',
-                        "-DCMAKE_GENERATOR_INSTANCE=$vsInstallation")
-                }
-            }
-        }
-    }
     if ($cmakePath) {
-        $cmakeBuild = Join-Path $buildRoot 'cmake'
         Write-Host "Building the $EngineConfiguration engine with CMake: $cmakePath (isolated launcher build directory)..."
         $configureArguments = @('-S', (Join-Path $repoRoot 'cpp-engine'), '-B',
             $cmakeBuild, "-DCMAKE_BUILD_TYPE=$EngineConfiguration") + $cmakeGeneratorArguments

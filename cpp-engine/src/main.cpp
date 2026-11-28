@@ -7,6 +7,13 @@
 #include <string>
 #include <string_view>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "isochrone/json_io.hpp"
 
 #ifndef ISOCHRONE_SYNTHETIC_NETWORK_PATH
@@ -28,6 +35,13 @@ double meter_argument(const char* argument) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+  // This CLI is also a backend child process. A native crash must return its
+  // exit code rather than wait in Windows error reporting until Python's
+  // deadline turns the crash into a misleading ENGINE_TIMEOUT. This applies
+  // only to this process; it does not change machine-wide reporting settings.
+  SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#endif
   if (argc == 2 && std::string_view(argv[1]) == "--health") {
     std::cout << isochrone::health_json() << '\n';
     return 0;
