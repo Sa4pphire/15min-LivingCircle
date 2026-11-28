@@ -9,7 +9,7 @@ from .mysql_regions import RegionStoreError, _digest, _identity, _json
 from .region_pois import METERS_PER_DEGREE, search_poi_snapshot
 from .spatial_graph import (CELL_METERS, FORMAT_VERSION, _bounds, _encode,
                            decode_graph_chunk, GraphAssembler, validate_catalog)
-from .graph_limits import ENGINE_GRAPH_LIMITS, check_read_budget, check_graph_counts
+from .graph_limits import CHUNK_GRAPH_LIMITS, ENGINE_GRAPH_LIMITS, check_read_budget, check_graph_counts
 
 
 def open_snapshot(repository, region_id, version_id):
@@ -54,6 +54,7 @@ class MySQLGraphStore:
         self.revision = self.model.get('graphRevision', self.source_revision)
         self.node_count = self.model['nodeCount']
         self.edge_count = self.model['edgeCount']
+        self.edge_components = self.model.get('edgeComponents')
         self.max_shared_width_meters = self.model['maxSharedWidthMeters']
 
     @property
@@ -69,6 +70,30 @@ class MySQLGraphStore:
 
     def load_all(self, *, limits=None):
         return self._load(None, limits)
+
+    def read_cell(self, cell):
+        """Keep every read on the same published region, version and read model."""
+        entry = self.model['chunks'].get(cell)
+        if entry is None:
+            return None
+        check_read_budget(entry['bytes'], CHUNK_GRAPH_LIMITS)
+        x, y = map(int, cell.split('_'))
+        with self.snapshot._repository._connection() as connection, connection.cursor() as cursor:
+            cursor.execute('SELECT cell_x,cell_y,sha256,payload FROM region_graph_chunks '
+                           'WHERE region_id=%s AND version_id=%s AND model_version=%s '
+                           'AND cell_x=%s AND cell_y=%s', (*self.snapshot._identity, x, y))
+            row = cursor.fetchone()
+        if row is None:
+            raise RegionStoreError('数据库缺少已发布图块，不能返回截断路网')
+        return self._decode_row(row, cell)[0]
+
+    def _decode_row(self, row, cell):
+        entry = self.model['chunks'][cell]
+        payload = bytes(row['payload'])
+        if (row['sha256'] != entry['sha256'] or len(payload) != entry['bytes']
+                or _digest(payload) != row['sha256']):
+            raise RegionStoreError('数据库图块校验失败')
+        return decode_graph_chunk(payload, cell, self.source_revision, entry), len(payload)
 
     def _load(self, bounds, limits):
         where, params = '', list(self.snapshot._identity)
@@ -90,14 +115,10 @@ class MySQLGraphStore:
                            'WHERE region_id=%s AND version_id=%s AND model_version=%s' + where, params)
             for row in cursor.fetchall():
                 cell = f"{row['cell_x']}_{row['cell_y']}"
-                payload = bytes(row['payload'])
-                specification = self.model['chunks'].get(cell)
-                if (cell not in expected or cell in seen or not specification
-                        or _digest(payload) != row['sha256'] or row['sha256'] != specification['sha256']
-                        or len(payload) != specification['bytes']):
+                if cell not in expected or cell in seen:
                     raise RegionStoreError('数据库图块校验失败')
-                chunk = decode_graph_chunk(payload, cell, self.source_revision, specification)
-                assembler.add_chunk(chunk, read_bytes=len(payload))
+                chunk, size = self._decode_row(row, cell)
+                assembler.add_chunk(chunk, read_bytes=size)
                 seen.add(cell)
         if seen != expected:
             raise RegionStoreError('数据库缺少已发布图块，不能返回截断路网')
@@ -198,6 +219,7 @@ class MySQLRegionSnapshot:
                 'boundsMeters': self.graph_store.bounds_meters, 'selectionSource': 'network-path-extent',
                 'nodeCount': self.graph_store.node_count, 'edgeCount': self.graph_store.edge_count,
                 'poiCount': self._model['poiCount'],
+                'poiSource': (self._model['poiMetadata'] or {}).get('source'),
                 'poiDataSource': 'region_package' if self._model['poiMetadata'] is not None else 'runtime_cache',
                 'poiQueryUrl': base + '/pois',
                 'assets': {role: f'{base}/assets/{role}' for role in ('context', 'alignment', 'pois')

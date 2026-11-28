@@ -57,7 +57,7 @@ GET /api/navigation/places
 POST /api/navigation/routes
   regionId + regionVersion + candidateId + origin + 可选 originEdgeId
   → 必要时 /place/v3/detail
-  → 当前版本坐标校准、完整图读取、入口匹配
+  → 当前版本坐标校准、起终点附近匹配、沿路按需读取图块
   → requestType=route 的 C++ 请求
   → 独立路线结果与接入说明
 
@@ -65,7 +65,7 @@ POST /api/navigation/poi-routes
   regionId + regionVersion + poiUid + origin + 可选 originEdgeId
   → 按 UID 读取当前版本区域 POI
   → 未命中时才按同一 UID 调用 /place/v3/detail
-  → 共用坐标校准、完整图、入口匹配及独立 C++ A*
+  → 共用入口匹配、分块路径搜索及独立 C++ A*
 ```
 
 地图入口的 `poiUid` 为地图数据已有的地点 UID（长度 1–255），无需创建搜索候选。后端从文件快照、固定图伴随快照或 MySQL 对应版本读取地点；MySQL 使用已有 UID 摘要唯一索引，并核对记录摘要和 UID，无需迁移表结构。区域记录存在时直接使用其位置和可选导航参考点，不因缺少参考点而额外查询百度。仅在线分析产生的临时 POI 不在区域快照时，才使用现有详情限流、超时和重试预算按 UID 补全；详情不存在返回 `404 / NAVIGATION_POI_UNAVAILABLE`。不按名称猜测同名地点，也不接受浏览器传入的目的地坐标作为计算依据，不新增持久化缓存。
@@ -76,17 +76,19 @@ POST /api/navigation/poi-routes
 
 候选中只有具体 POI 才进入路线解析；热词点击后继续搜索。默认保留百度相关性排序。显示点和导航参考点不必相同，显示点无法投影但参考点可用时，地图会说明当前标记为导航参考点。
 
-## 入口与完整图边界
+## 入口与分块算路
 
 优先使用区域图中明确绑定 `baidu:UID` 的设施入口，不按名称猜测设施身份。没有绑定入口时，从导航参考点（缺失则用显示点）估算附近可步行边上的接入，过滤超过配置距离的连接。这些估算不能证明围墙、水域或现实通行权限；来源与未核实状态随结果保留。
 
-路线准备先加载该版本完整图，再选择入口；不会把十五分钟局部图当成导航全图。分块全图超过既有读取预算时返回 `GRAPH_INPUT_LIMIT`，不把尚未读取的区域当成不连通。固定图版本匹配时借用已有只读快照，通过 `ComputeOnGraph` 发送轻请求，仍由共享 Gate 管理计算。
+普通区域导航固定区域包版本，先读取起点和目的地入口附近的 1 公里网格。搜索扩展到某个路网节点时，再读取该节点相接的道路。跨块道路沿用原始道路和端点 ID，因此可以经过起终点之间其他街区绕行。搜索费用包含步行、过街等待和末段接入。最终将路径和起终点匹配需要的道路交给现有 C++ 引擎生成路线几何、分段和耗时。
+
+文件区域包和 MySQL 均使用这条路径。每个实际读取的块均校验版本和内容，单块和最终引擎输入各自执行大小限制。已配置且版本匹配的固定图继续通过 `ComputeOnGraph` 复用内存快照。v1 文件包首次准备磁盘分块缓存时仍需要读取源图，v2 包直接使用发布的图块。
 
 搜索结果、请求和当前图版本必须一致。超出图覆盖、校准不可用、无法接入、完整图内不连通、服务故障与配额错误分别处理。`unmapped` 发生在引擎执行前，算法标记为 null；引擎实际执行后才标记 A*。
 
 ## C++ 部署与兼容
 
-需要重新构建并替换所使用的 CLI 或 Linux RPC 二进制，重启相应服务；源码变化不自动更新已有进程。本轮没有替换运行中的服务。无需重新生成 protobuf，因为现有两个计算 RPC 都承载明确区分类型的 JSON 请求，Gate、取消和 deadline 沿原路径执行。
+引擎需支持 `requestType: "route"`。分块读取和路径搜索在 Python 后端完成，已支持该协议的 CLI 和 Linux RPC 二进制可以继续使用。通过 `start-demo.ps1` 启动的后端需要重启才能加载新 Python 代码。
 
 旧 `routeOnly` 继续 Dijkstra 和原有分析契约。新 `requestType: "route"` 使用独立 `RouteRequest / RouteResult + compute_route`，不含 `thresholdSeconds`、其他设施统计或生活圈几何。详见 [C++ 路线协议](../contracts/navigation-route.README.md)与 [A* 实现](astar-routing.md)。
 

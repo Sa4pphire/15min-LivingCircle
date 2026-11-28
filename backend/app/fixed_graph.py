@@ -6,6 +6,7 @@ Neither preparation nor POI lookup reads the current authoring network.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ from .network import (METERS_PER_DEGREE, UnsupportedAreaError, _contains_point,
                       _facility_entrances, _local_point, _valid_xy,
                       build_engine_payload)
 from .region_pois import search_poi_snapshot, validate_poi_snapshot
+from .route_components import node_components
 from .schemas import CenterPoint
 
 MAX_DOCUMENT_BYTES = 20_000_000
@@ -179,6 +181,11 @@ class FixedGraphContext:
     _metadata: dict
     _poi_frame: tuple | None
     _pois: dict | None
+    alignment_asset: dict | None = None
+
+    @cached_property
+    def route_node_components(self):
+        return node_components(self._network['edges'])
 
     def prepare_request(self, center: CenterPoint, origin_edge_id: str | None = None
                         ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -268,7 +275,7 @@ def _make_context(artifact: dict, companion: dict, graph_id: str,
     defaults = {key: companion[key] for key in ("facilities", "serviceCategories", "originEdgeId")
                 if key in companion}
     return FixedGraphContext(graph_id, artifact["regionId"], artifact["synthetic"],
-                             network, defaults, metadata, frame, pois)
+                             network, defaults, metadata, frame, pois, companion.get('alignment'))
 
 
 def load_fixed_graph_context(artifact_path: Path, expected_graph_id: str,

@@ -14,19 +14,23 @@ from time import monotonic
 from uuid import uuid4
 
 from .baidu.navigation import BaiduNavigationClient, BaiduNavigationLimiter
+from .chunk_route_graph import ChunkRouteGraph
 from .engine import run_engine
 from .engine_errors import EngineError
-from .graph_limits import ENGINE_GRAPH_LIMITS
 from .network import _contains_point, _facility_entrances, _local_point, _to_map_coordinate, _valid_xy
 from .poi_routes import estimate_poi_access
+from .region_pois import poi_facility_id
 from .schemas import CenterPoint
 from .settings import settings
+from .route_components import fixed_component_labels
+from .simulation_snap import project, select_simulation_projection
 from .spatial_context import load_spatial_analysis_context
 
 
 CANDIDATE_TTL_SECONDS = 600
 CANDIDATE_CAPACITY = 1000
 SEARCH_TIMEOUT_SECONDS = 25
+NAVIGATION_WALK_SPEED = 1.3
 
 
 class NavigationError(ValueError):
@@ -91,15 +95,11 @@ class NavigationRegion:
             return frame[0](geographic) if frame else None
         return None
 
-    def complete_graph(self):
-        if self.fixed:
-            return {**self.context._network, 'facilities': self.context._defaults.get('facilities', [])}
-        return self.context.store.load_all(limits=ENGINE_GRAPH_LIMITS)[0]
-
-    def bound_facility(self, uid):
+    def bound_facility(self, uid, source='baidu'):
         facilities = (self.context._defaults.get('facilities', []) if self.fixed
                       else self.header.get('facilities', []))
-        return next((value for value in facilities if value.get('id') == 'baidu:' + uid), None)
+        facility_id = poi_facility_id(uid, source)
+        return next((value for value in facilities if value.get('id') == facility_id), None)
 
     def contains(self, point):
         if not _inside(point, self.bounds):
@@ -113,7 +113,7 @@ class NavigationRegion:
 
 
 def candidate_coverage(region, item):
-    bound = region.bound_facility(item.get('uid', ''))
+    bound = region.bound_facility(item.get('uid', ''), item.get('source', 'baidu'))
     if bound and any(region.contains(entrance['streetAccessPointMeters'])
                      for entrance in _facility_entrances(bound)):
         return 'inside', '当前区域已有绑定入口'
@@ -128,8 +128,47 @@ def candidate_coverage(region, item):
     return 'inside', ''
 
 
+def _projection_info(original, position):
+    return {'originalPointMeters': list(original),
+            'projectedPointMeters': position.point if position else None,
+            'edgeId': position.edge_id if position else None,
+            'distanceMeters': math.dist(original, position.point) if position else None}
+
+
+def _simulation_endpoints(region, reader, start, end, facility, origin_edge_id):
+    limit = settings.navigation_max_access_meters
+    bound = facility['entrances'] if facility else None
+    if reader is None:
+        starts = ends = region.context._network['edges']
+        def components(edges):
+            return fixed_component_labels(region.context, edges)
+    else:
+        starts = reader.nearby_edges(start, limit)
+        components = reader.component_labels
+        if bound:
+            ends = reader.entrance_edges(bound)
+        else:
+            ends = reader.nearby_edges(end, limit)
+    pair = select_simulation_projection(start, end, starts, ends, limit, components,
+                                        origin_edge_id=origin_edge_id, entrances=bound)
+    projection = {'limitMeters': limit, 'adjusted': pair.adjusted,
+                  'origin': _projection_info(start, pair.origin),
+                  'destination': _projection_info(end, pair.destination)}
+    if bound and pair.destination:
+        by_id = {e['id']: e for e in ends}
+        by_entrance = {}
+        for entry in bound:
+            road_point = entry['streetAccessPointMeters']
+            anchor = project(road_point, by_id[entry['accessEdgeId']])
+            end_point = (entry.get('accessPathMeters') or [road_point])[-1]
+            by_entrance[entry['id']] = _projection_info(end_point, anchor)
+        projection['destination'] = by_entrance[pair.destination.entrance['id']]
+        facility['_endpointProjections'] = by_entrance
+    return pair, projection
+
+
 def prepare_route(region, item, origin, origin_edge_id):
-    """Resolve one target and load the full graph before choosing entrances."""
+    """Resolve the endpoints and prepare a route on their pinned graph version."""
     start = region.project(origin)
     if not region.contains(start):
         raise NavigationError('NAVIGATION_ORIGIN_OUTSIDE', '起点无法投影到当前路网，请在地图范围内重新选择。')
@@ -138,7 +177,8 @@ def prepare_route(region, item, origin, origin_edge_id):
         if not any(_contains_point(ring, *start) for ring in areas):
             raise NavigationError('NAVIGATION_ORIGIN_UNMAPPED', '起点不在已建模的公共步行空间内。')
     # Reuse only an explicit UID binding, never a name-based facility match.
-    bound = region.bound_facility(item['uid'])
+    source = item.get('source', 'baidu')
+    bound = region.bound_facility(item['uid'], source)
     facility = ({**deepcopy(bound), 'entrances': deepcopy(_facility_entrances(bound))}
                 if bound else None)
     target = item.get('navigationPoint') or item.get('displayPoint')
@@ -155,9 +195,20 @@ def prepare_route(region, item, origin, origin_edge_id):
     elif not region.contains(local):
         raise NavigationError('NAVIGATION_DESTINATION_OUTSIDE', '目的地超出当前路网覆盖范围，尚不能计算路线。')
 
-    graph = region.complete_graph()
-    if facility is None:
-        facility, _ = estimate_poi_access(item['uid'], local, graph['edges'])
+    reader = None if region.fixed else ChunkRouteGraph(region.context.store)
+    pair = None
+    if region.header.get('synthetic') is True:
+        pair, projection = _simulation_endpoints(region, reader, start, local, facility, origin_edge_id)
+        if pair.status == 'ready':
+            if facility is None:
+                facility = {'id': f"estimated-poi:{item['uid']}"}
+            facility['entrances'] = pair.entrances
+    elif facility is None:
+        # A permitted connector and any sidewalk it could cross lie inside
+        # this destination-centred box, including roads spanning several cells.
+        nearby = (reader.nearby_edges(local, settings.navigation_max_access_meters)
+                  if reader is not None else region.context._network['edges'])
+        facility, _ = estimate_poi_access(item['uid'], local, nearby)
         if facility:
             facility['entrances'] = [entrance for entrance in facility['entrances']
                 if sum(math.dist(a, b) for a, b in zip(entrance.get('accessPathMeters', []),
@@ -169,13 +220,27 @@ def prepare_route(region, item, origin, origin_edge_id):
                'displayLocalPointMeters': region.project(item.get('displayPoint')),
                'localPointMeters': local,
                'accessReference': ('bound_entrance' if bound else
-                                   'baidu_navigation_point' if item.get('navigationPoint') else 'poi_location')}
+                                   source + '_navigation_point' if item.get('navigationPoint') else 'poi_location')}
     base = {'schemaVersion': 1, 'regionId': region.identity, 'regionVersion': region.version,
             'candidateId': item['id'], 'coordType': region.coord_type,
             'destination': details, 'accessVerified': bool(bound and bound.get('accessVerified') is True),
             'destinationAccessMode': 'bound_entrance' if bound else 'estimated_straight_line',
             'destinationAccessDistanceMeters': 0, 'geometry': None, 'segments': [],
             'warnings': []}
+    if pair is not None:
+        base['projection'] = projection
+        if pair.status != 'ready':
+            limit = projection['limitMeters']
+            messages = {'unmapped_origin': f'起点在 {limit:g} 米内没有可用的步行道投影。',
+                        'unmapped_destination': f'终点在 {limit:g} 米内没有可用的步行道投影。',
+                        'unreachable': '两端已找到步行道，但附近候选道路之间没有连通的模拟路线。'}
+            if origin_edge_id and pair.origin is None:
+                messages['unmapped_origin'] = f'选定的起点步道不在 {limit:g} 米接入范围内，请重新选择起点。'
+            elif pair.origin is None and pair.destination is None:
+                messages['unmapped_origin'] = f'起点和终点在各自 {limit:g} 米范围内都没有可用的步行道投影。'
+            status = 'unreachable' if pair.status == 'unreachable' else 'unmapped'
+            return None, {**base, 'status': status, 'algorithm': None, 'message': messages[pair.status]}, None
+        start, origin_edge_id = pair.origin.point, pair.origin.edge_id
     if facility is None:
         return None, {**base, 'status': 'unmapped', 'algorithm': None,
                       'message': f'目的地附近没有可用接入，或接入距离超过 {settings.navigation_max_access_meters:g} 米。'}, None
@@ -184,12 +249,12 @@ def prepare_route(region, item, origin, origin_edge_id):
                'originMeters': {'xMeters': start[0], 'yMeters': start[1]},
                'maxOriginSnapMeters': settings.navigation_max_access_meters,
                'allowOffNetworkOrigin': region.header.get('synthetic') is True,
-               'walkingSpeedMetersPerSecond': 1.3, 'crossingWaitSeconds': 20,
-               'destination': {'id': facility['id'], 'entrances': facility['entrances']},
-               'nodes': graph['nodes'], 'edges': graph['edges']}
+               'walkingSpeedMetersPerSecond': NAVIGATION_WALK_SPEED, 'crossingWaitSeconds': 20,
+               'destination': {'id': facility['id'], 'entrances': facility['entrances']}}
     if origin_edge_id is not None:
         payload['originEdgeId'] = origin_edge_id
-    return payload, base, facility
+    graph = reader.route_graph(payload) if reader is not None else region.context._network
+    return {**payload, 'nodes': graph['nodes'], 'edges': graph['edges']}, base, facility
 
 
 def route_result(result, region, base, facility):
@@ -201,7 +266,7 @@ def route_result(result, region, base, facility):
     base = {**base, 'algorithm': 'astar',
             'warnings': list(result.get('diagnostics', {}).get('warnings', []))}
     if not route['connected']:
-        return {**base, 'status': 'unreachable', 'message': '起点与目的地接入道路在当前完整区域路网中不连通。'}
+        return {**base, 'status': 'unreachable', 'message': '起点与目的地的接入道路在当前区域步行路网中不连通。'}
 
     def number(value):
         return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
@@ -220,16 +285,33 @@ def route_result(result, region, base, facility):
         raise EngineError('C++ 路线入口或路段无效。', code='ENGINE_PROTOCOL_ERROR')
     coordinates = path(route.get('pathMeters'))
     segments = []
-    for index, segment in enumerate(route['segments']):
+    extra_distance = extra_seconds = 0.0
+    if 'projection' in base:
+        projection = dict(base['projection'])
+        if '_endpointProjections' in facility:
+            projection['destination'] = facility['_endpointProjections'][selected['id']]
+        base = {**base, 'projection': projection}
+        origin = projection['origin']
+        if origin['distanceMeters'] > 1e-8:
+            extra_distance = origin['distanceMeters']
+            extra_seconds = extra_distance / NAVIGATION_WALK_SPEED
+            access = path([origin['originalPointMeters'], origin['projectedPointMeters']])
+            coordinates = [access[0], *coordinates]
+            segments.append({'type': 'Feature', 'geometry': {'type': 'LineString', 'coordinates': access},
+                             'properties': {'id': 0, 'edgeId': '', 'kind': 'origin_access',
+                                            'travelTimeSeconds': extra_seconds}})
+            base['warnings'] = [*base['warnings'], 'UNVERIFIED_STRAIGHT_LINE_ORIGIN_ACCESS']
+    for segment in route['segments']:
         if not isinstance(segment, dict) or not number(segment.get('travelTimeSeconds')):
             raise EngineError('C++ 路段费用无效。', code='ENGINE_PROTOCOL_ERROR')
         segments.append({'type': 'Feature', 'geometry': {'type': 'LineString', 'coordinates': path(segment.get('pathMeters'))},
-                         'properties': {'id': index, 'edgeId': segment.get('edgeId'), 'kind': segment.get('kind'),
+                         'properties': {'id': len(segments), 'edgeId': segment.get('edgeId'), 'kind': segment.get('kind'),
                                         'travelTimeSeconds': segment['travelTimeSeconds']}})
     access_path = selected.get('accessPathMeters', [])
     estimated = base['destinationAccessMode'] == 'estimated_straight_line'
     return {**base, 'status': 'ready', 'geometry': {'type': 'LineString', 'coordinates': coordinates},
-            'segments': segments, 'travelTimeSeconds': route['travelTimeSeconds'], 'lengthMeters': route['lengthMeters'],
+            'segments': segments, 'travelTimeSeconds': route['travelTimeSeconds'] + extra_seconds,
+            'lengthMeters': route['lengthMeters'] + extra_distance,
             'crossingWaitSeconds': route['crossingWaitSeconds'], 'entranceId': route['entranceId'],
             'destinationCoordinates': coordinates[-1],
             'destination': {**base['destination'], 'accessPointMeters': selected['streetAccessPointMeters']},
@@ -337,7 +419,7 @@ class NavigationService:
             if region.revision != record['revision']:
                 raise NavigationError('NAVIGATION_REGION_CHANGED', '路网已更新，请重新搜索目的地。', 409)
             item = deepcopy(record['item'])
-            if not record['detailChecked'] and region.bound_facility(item['uid']) is None:
+            if not record['detailChecked'] and await owned_read(region.bound_facility, item['uid']) is None:
                 client = self.client_factory(limiter=self.limiter)
                 try:
                     async with asyncio.timeout(SEARCH_TIMEOUT_SECONDS):
@@ -359,6 +441,7 @@ class NavigationService:
             if record is not None:
                 navigation_point = record.get('navigationPoint')
                 item = {'id': request.poiUid, 'uid': record['uid'],
+                        'source': record.get('source', 'baidu'),
                         'name': record['name'], 'address': record['address'],
                         'displayPoint': {'lng': record['lng'], 'lat': record['lat'], 'coordType': 'bd09ll'},
                         'navigationPoint': {'lng': navigation_point[0], 'lat': navigation_point[1],

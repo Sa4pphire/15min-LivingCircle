@@ -48,7 +48,7 @@ async def _respond(operation):
     except RegionVersionUnavailable as exc:
         raise HTTPException(409, detail={'code': 'NAVIGATION_REGION_CHANGED', 'message': '区域版本已更新，请重新加载区域。'}) from exc
     except GraphLimitExceeded as exc:
-        raise HTTPException(422, detail={'code': exc.code, 'message': '当前完整区域图超过计算预算，未使用截断路网计算。'}) from exc
+        raise HTTPException(422, detail={'code': exc.code, 'message': '导航所需的路网分块或路线数据超过单次处理上限。'}) from exc
     except RegionStoreError as exc:
         raise HTTPException(503, detail={'code': 'NAVIGATION_REGION_UNAVAILABLE', 'message': '区域数据服务暂时不可用，请稍后重试。'}) from exc
     except EngineError as exc:

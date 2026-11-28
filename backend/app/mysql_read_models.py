@@ -4,6 +4,7 @@ from pathlib import PurePosixPath
 
 from .poi_categories import CATEGORIES, poi_rank
 from .region_pois import validate_poi_snapshot
+from .route_components import edge_component_ordinals
 from .spatial_graph import (CELL_METERS, FORMAT_VERSION, _cells, _encode, _extent,
                             _sha, _validated_graph, validate_catalog, decode_graph_chunk)
 
@@ -88,6 +89,8 @@ def build_read_model(manifest, files):
              'chunks': catalog, 'poiCount': len(rows), 'categoryOrder': list(CATEGORY_ORDER),
              'poiMetadata': ({key: value for key, value in poi_document.items() if key != 'items'}
                              if poi_document is not None else None)}
+    if graph.get('synthetic') is True:
+        model['edgeComponents'] = edge_component_ordinals(graph['edges'])
     return model, chunks, rows
 
 
@@ -176,6 +179,8 @@ def _build_native_read_model(manifest, files):
              'chunks': entries, 'poiCount': len(rows), 'categoryOrder': list(CATEGORY_ORDER),
              'poiMetadata': ({key: value for key, value in poi_document.items() if key != 'items'}
                              if poi_document is not None else None)}
+    if 'edgeComponents' in catalog:
+        model['edgeComponents'] = catalog['edgeComponents']
     return model, chunks(), rows
 
 

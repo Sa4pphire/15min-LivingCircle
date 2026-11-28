@@ -1,4 +1,4 @@
-"""On-demand routes use the completed analysis graph and its bound entrances.
+"""On-demand routes use the analysis's pinned graph and its bound entrances.
 
 No Baidu calls or mutations of the saved road-network file. Synthetic preview
 may estimate a straight parcel connector when no bound entrance is available.
@@ -8,11 +8,12 @@ import asyncio
 import math
 
 from .engine import run_engine
-from .network import _local_point, _to_map_coordinate, _valid_xy
+from .chunk_route_graph import ChunkRouteGraph
+from .network import _facility_entrances, _local_point, _to_map_coordinate, _valid_xy
 from .pois import _projection
 from .schemas import CenterPoint
 from .walking_types import is_walkway, is_separated_walkway, access_mode
-from .spatial_requests import complete_spatial_payload
+from .spatial_graph import CELL_METERS
 
 
 # Only broaden a synthetic destination's LOCAL access, not the walking graph.
@@ -120,6 +121,35 @@ def estimate_poi_access(poi_id: str, point, edges: list[dict]) -> tuple[dict | N
     return {"id": f"estimated-poi:{poi_id}", "entrances": entrances}, nearest_distance
 
 
+def _chunked_analysis_route(store, payload, poi_id, facility, point):
+    reader = ChunkRouteGraph(store)
+    distance = 0
+    if facility is None:
+        if not _valid_xy(point):
+            return payload, None, distance
+        # This older analysis endpoint accepts the nearest walkway even far from
+        # the POI. Include the entire 10 m candidate band and any crossing blockers.
+        bounds = store.bounds_meters
+        extent = max(abs(point[axis] - bounds[key]) for axis, key in
+                     ((0, 'minX'), (0, 'maxX'), (1, 'minY'), (1, 'maxY')))
+        radius = min(CELL_METERS / 2, extent)
+        while True:
+            edges = reader.nearby_edges(point, radius)
+            if radius >= extent or any(
+                _projection(point, a, b)[0] + ACCESS_DISTANCE_BAND_METERS <= radius
+                for edge in edges if is_walkway(edge)
+                for a, b in zip(edge['pathMeters'], edge['pathMeters'][1:])
+            ):
+                facility, distance = estimate_poi_access(poi_id, point, edges)
+                break
+            radius = min(extent, radius * 2)
+    if facility is None:
+        return payload, None, distance
+    destination = {'id': facility['id'], 'entrances': _facility_entrances(facility)}
+    graph = reader.route_graph({**payload, 'destination': destination})
+    return {**payload, **graph}, facility, distance
+
+
 class RouteUnavailable(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -187,12 +217,6 @@ class PoiRouteStore:
 
     async def _route_facility(self, analysis_id, poi_id, payload, metadata, facility, point) -> dict:
         """Shared route-only calculation; all destination authorization precedes it."""
-        # Routes retain the full connected/outside-threshold contract. A first
-        # result may only have loaded local chunks; expand before even choosing
-        # destination entrances, so a missing nearby edge cannot cause a snap
-        # to the edge of the query window. Do not mutate the saved report context.
-        payload = await asyncio.to_thread(complete_spatial_payload, payload, dict(metadata),
-                                         reason='exact_route')
         base = {"schemaVersion": 1, "analysisId": analysis_id, "poiId": poi_id,
                 "algorithm": "dijkstra", "coordType": metadata["coordType"],
                 "networkSource": "synthetic", "accessVerified": False}
@@ -201,7 +225,11 @@ class PoiRouteStore:
             base["graphId"] = graph_id
         estimated_access = facility is None
         access_distance = 0
-        if estimated_access:
+        context = metadata.get('_regionReadContext')
+        if context is not None and graph_id is None:
+            payload, facility, access_distance = await asyncio.to_thread(
+                _chunked_analysis_route, context.store, payload, poi_id, facility, point)
+        elif estimated_access:
             facility, access_distance = estimate_poi_access(poi_id, point, payload["edges"])
         base["destinationAccessMode"] = "estimated_straight_line" if estimated_access else "bound_entrance"
         base["destinationAccessDistanceMeters"] = access_distance

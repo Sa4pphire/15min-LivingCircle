@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 
 from .walking_types import normalize_graph
+from .route_components import edge_component_ordinals
 from .graph_limits import (CHUNK_GRAPH_LIMITS, ENGINE_GRAPH_LIMITS, MAX_GRAPH_CATALOG_BYTES,
                            MAX_GRAPH_CHUNK_BYTES, GraphLimitExceeded,
                            GraphReadLimits, check_graph_counts,
@@ -151,6 +152,11 @@ def validate_catalog(document, source_revision=None, *, require_files=True):
     if (not _finite(document.get('maxSharedWidthMeters'))
             or document['maxSharedWidthMeters'] < 0):
         raise ValueError('空间图共享道路最大宽度无效')
+    labels = document.get('edgeComponents')
+    if labels is not None and (not isinstance(labels, list) or len(labels) != document['edgeCount']
+                               or any(type(label) is not int or not 0 <= label <= i
+                                      for i, label in enumerate(labels))):
+        raise ValueError('图目录的道路连通分量索引无效')
     _bounds(document.get('sourceBoundsMeters'))
     return document
 
@@ -248,6 +254,7 @@ class SpatialGraphStore:
         self.source_revision = manifest['sourceRevision']
         self.revision = _graph_revision or self.source_revision
         self.node_count, self.edge_count = manifest['nodeCount'], manifest['edgeCount']
+        self.edge_components = manifest.get('edgeComponents')
         self.max_shared_width_meters = manifest['maxSharedWidthMeters']
         self._bounds = _bounds(manifest['sourceBoundsMeters'])
         self._header, self._chunks = manifest['header'], manifest['chunks']
@@ -272,20 +279,29 @@ class SpatialGraphStore:
         """Explicit full materialization; online callers must pass a budget."""
         return self._load(list(self._chunks), None, limits)
 
+    def read_cell(self, cell):
+        """Read one published navigation cell, with full edges and source ordinals."""
+        if cell not in self._chunks:
+            return None
+        return self._read_chunk(cell, MAX_GRAPH_CHUNK_BYTES)[0]
+
+    def _read_chunk(self, cell, maximum):
+        entry = self._chunks[cell]
+        path = (self.directory / entry['file']).resolve()
+        if not path.is_relative_to(self.directory):
+            raise ValueError('图块文件必须位于图目录内')
+        raw = read_bounded(path, maximum)
+        return decode_graph_chunk(raw, cell, self.source_revision, entry), len(raw)
+
     def _load(self, cells, query, limits):
         check_read_budget(sum(self._chunks[cell].get('bytes', 0) for cell in cells), limits)
         assembled = GraphAssembler(self._header, limits=limits)
         for cell in cells:
-            entry = self._chunks[cell]
-            path = (self.directory / entry['file']).resolve()
-            if not path.is_relative_to(self.directory):
-                raise ValueError('图块文件必须位于图目录内')
             maximum = MAX_GRAPH_CHUNK_BYTES
             if limits is not None:
                 maximum = min(maximum, limits.max_read_bytes - assembled.read_bytes)
-            raw = read_bounded(path, maximum)
-            chunk = decode_graph_chunk(raw, cell, self.source_revision, entry)
-            assembled.add_chunk(chunk, read_bytes=len(raw))
+            chunk, size = self._read_chunk(cell, maximum)
+            assembled.add_chunk(chunk, read_bytes=size)
         graph = assembled.build_graph()
         stats = {'loadedNodeCount': assembled.node_count, 'loadedEdgeCount': assembled.edge_count,
                  'sourceNodeCount': self.node_count, 'sourceEdgeCount': self.edge_count,
@@ -310,7 +326,11 @@ def open_native_graph(catalog_path: Path, expected_catalog_sha: str) -> SpatialG
 def _export(raw: bytes, revision: str, cache_dir: Path) -> SpatialGraphStore:
     target = cache_dir / f'v{FORMAT_VERSION}-{revision}'
     if target.exists():
-        return SpatialGraphStore(target, revision)
+        store = SpatialGraphStore(target, revision)
+        # A previously exported v1 cache can reuse its immutable cells.
+        if store.edge_components is None and store._header.get('synthetic') is True:
+            store.edge_components = edge_component_ordinals(json.loads(raw)['edges'])
+        return store
     graph, nodes = _validated_graph(raw)
     header = {k: value for k, value in graph.items() if k not in ('nodes', 'edges')}
     source_bounds = _extent([point for edge in graph['edges'] for point in edge['pathMeters']])
@@ -353,7 +373,13 @@ def _export(raw: bytes, revision: str, cache_dir: Path) -> SpatialGraphStore:
             manifest['chunks'][cell] = {'file': filename, 'sha256': _sha(content),
                                         'bytes': len(content), 'nodeCount': len(chunk['nodes']),
                                         'edgeCount': len(chunk['edges'])}
+        if graph.get('synthetic') is True:
+            manifest['edgeComponents'] = edge_component_ordinals(graph['edges'])
         catalog_raw = _encode(manifest)
+        if len(catalog_raw) > MAX_GRAPH_CATALOG_BYTES and 'edgeComponents' in manifest:
+            # This acceleration index is optional in a v1 catalog.
+            del manifest['edgeComponents']
+            catalog_raw = _encode(manifest)
         if len(catalog_raw) > MAX_GRAPH_CATALOG_BYTES:
             raise GraphLimitExceeded('空间图目录超过 20,000,000 字节上限')
         (staging / 'manifest.json').write_bytes(catalog_raw)
