@@ -138,8 +138,7 @@ int main(int argc, char* argv[]) {
 #endif
     // The service owns the snapshot and is constructed before its borrowing
     // server. No request can observe a partially loaded graph.
-    isochrone::rpc::EngineServiceImpl service(
-        options.compute_capacity, std::move(snapshot));
+    isochrone::rpc::EngineServiceImpl service(options.compute_capacity, std::move(snapshot));
     grpc::ServerBuilder builder;
     const std::string address = isochrone::rpc::loopback_address(options.port);
     int selected_port{};

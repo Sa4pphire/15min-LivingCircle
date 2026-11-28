@@ -98,9 +98,7 @@ int main(int argc, char* argv[]) {
     grpc::ChannelArguments arguments;
     arguments.SetMaxReceiveMessageSize(isochrone::rpc::kMaxSendMessageBytes);
     arguments.SetMaxSendMessageSize(isochrone::rpc::kMaxReceiveMessageBytes);
-    const auto channel = grpc::CreateCustomChannel(
-        isochrone::rpc::loopback_address(options.port),
-        grpc::InsecureChannelCredentials(), arguments);
+    const auto channel = grpc::CreateCustomChannel(isochrone::rpc::loopback_address(options.port),grpc::InsecureChannelCredentials(), arguments);
     auto stub = livingcircle::engine::v1::EngineService::NewStub(channel);
     grpc::ClientContext context;
     livingcircle::engine::v1::JsonReply reply;

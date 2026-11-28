@@ -284,19 +284,22 @@ void EngineServiceImpl::BeginDrain() noexcept {
     ::grpc::ServerContext* context,
     const ::livingcircle::engine::v1::GraphComputeRequest* request,
     GraphComputeReply* response) {
-  return RunComputeCall("ComputeOnGraph", *context, *response, draining_, computing_,
-      [&](const ExecutionControl& control) {
-        control.Checkpoint();
-        // Selection errors bypass the JSON business-error envelope. The store
-        // never loads or substitutes a graph while processing a request.
-        const GraphSnapshot& snapshot = graphs_.require(request->graph_id());
-        response->set_graph_id(snapshot.id());
-        return BuildBusinessReply(request->analysis_request_json(), control,
-            parse_engine_request,
-            [&snapshot](const EngineInput& input, const ExecutionControl& execution) {
-              return compute(snapshot, input, execution);
-            });
-      });
+  const auto build_graph_reply = [this, request, response](const ExecutionControl& control) {
+    control.Checkpoint();
+    // Selection errors bypass the JSON business-error envelope. The store
+    // never loads or substitutes a graph while processing a request.
+
+    const GraphSnapshot& snapshot = graphs_.require(request->graph_id());
+    response->set_graph_id(snapshot.id());
+
+    const auto compute_on_snapshot = [&snapshot](const EngineInput& input, const ExecutionControl& execution) {
+      return compute(snapshot, input, execution);
+    };
+    return BuildBusinessReply(request->analysis_request_json(), control,parse_engine_request, compute_on_snapshot);
+  };
+
+  return RunComputeCall("ComputeOnGraph", *context, *response, draining_,
+                        computing_, build_graph_reply);
 }
 
 ::grpc::Status EngineServiceImpl::Health(

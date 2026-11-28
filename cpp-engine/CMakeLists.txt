@@ -29,8 +29,7 @@ add_library(isochrone_geometry
   src/ring_builder.cpp
   src/simplify.cpp
 )
-target_include_directories(isochrone_geometry PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(isochrone_geometry PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 isochrone_target_defaults(isochrone_geometry)
 
 # The computation library has no JSON, filesystem, gRPC or Protobuf dependency.
