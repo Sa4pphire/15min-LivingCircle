@@ -1,6 +1,5 @@
 #include "isochrone/json_io.hpp"
 #include "isochrone/input_limits.hpp"
-#include "isochrone/paged_graph.hpp"
 
 #include <cctype>
 #include <charconv>
@@ -8,8 +7,6 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <map>
-#include <limits>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,9 +28,7 @@ struct JsonValue {
 
 class Parser {
  public:
-  explicit Parser(std::string_view source,
-                  std::size_t max_values = std::numeric_limits<std::size_t>::max())
-      : source_(source), remaining_values_(max_values) {}
+  explicit Parser(std::string_view source) : source_(source) {}
 
   JsonValue parse() {
     JsonValue result = value(0);
@@ -164,8 +159,6 @@ class Parser {
 
   JsonValue value(unsigned depth) {
     if (depth > 64) fail("JSON nesting is too deep");
-    if (remaining_values_ == 0) fail("JSON value budget exceeded");
-    --remaining_values_;
     spaces();
     if (position_ == source_.size()) fail("unexpected end of JSON");
     JsonValue result;
@@ -273,7 +266,6 @@ class Parser {
 
   std::string_view source_;
   std::size_t position_{};
-  std::size_t remaining_values_;
 };
 
 const JsonValue& field(const JsonValue& parent, const char* key) {
@@ -759,182 +751,5 @@ EngineInput parse_synthetic_network(std::string_view input, Point origin,
   }
   return finish_complete_input(root, std::move(result));
 }
-
-namespace paged {
-namespace {
-std::uint64_t reference(const JsonValue& value) {
-  const double raw = number(value);
-  if (raw < 1 || raw > static_cast<double>(kMaxReference) || std::floor(raw) != raw)
-    throw GraphError("ROUTING_DATA_INVALID", "Invalid routing reference");
-  return static_cast<std::uint64_t>(raw);
-}
-std::string source_id(const JsonValue& value) {
-  auto result = string(value);
-  if (result.empty() || result.size() > 1024)
-    throw GraphError("ROUTING_DATA_INVALID", "Invalid routing source identity");
-  return result;
-}
-double nonnegative(const JsonValue& value) {
-  const auto result = number(value);
-  if (!std::isfinite(result) || result < 0)
-    throw GraphError("ROUTING_DATA_INVALID", "Invalid routing cost or coordinate bound");
-  return result;
-}
-std::optional<double> wait_value(const JsonValue& value) {
-  if (value.type == JsonValue::Type::null_value) return std::nullopt;
-  return nonnegative(value);
-}
-std::size_t edge_memory(const WalkEdge& e) {
-  return e.path.capacity() * sizeof(Point) + e.id.capacity() + e.from.capacity() +
-      e.to.capacity() + e.street_block_id.capacity() + e.side.capacity() +
-      e.shared_way_type.capacity();
-}
-}
-
-GraphMetadata decode_metadata(std::string_view payload, GraphIdentity identity) try {
-  if (payload.size() > 65536)
-    throw GraphError("ROUTING_DATA_INVALID", "Routing metadata exceeds byte limit");
-  const auto root = Parser(payload, kMaxPageValues).parse();
-  if (number(field(root, "formatVersion")) != 1 ||
-      number(field(root, "modelVersion")) != identity.model_version ||
-      string(field(root, "regionId")) != identity.region_id ||
-      string(field(root, "packageVersionId")) != identity.version_id)
-    throw GraphError("ROUTING_VERSION_MISMATCH", "Routing metadata identity differs");
-  GraphMetadata result;
-  result.identity = std::move(identity);
-  result.synthetic = boolean(field(root, "synthetic"));
-  const auto& bounds = field(root, "boundsMeters");
-  result.bounds = {number(field(bounds, "minX")), number(field(bounds, "maxX")),
-                   number(field(bounds, "minY")), number(field(bounds, "maxY"))};
-  if (result.bounds.min_x > result.bounds.max_x || result.bounds.min_y > result.bounds.max_y)
-    throw GraphError("ROUTING_DATA_INVALID", "Invalid routing bounds");
-  const auto& spatial = field(root, "spatialBoundsMeters");
-  result.spatial_bounds = {number(field(spatial, "minX")), number(field(spatial, "maxX")),
-                           number(field(spatial, "minY")), number(field(spatial, "maxY"))};
-  if (result.spatial_bounds.min_x > result.bounds.min_x ||
-      result.spatial_bounds.max_x < result.bounds.max_x ||
-      result.spatial_bounds.min_y > result.bounds.min_y ||
-      result.spatial_bounds.max_y < result.bounds.max_y)
-    throw GraphError("ROUTING_DATA_INVALID", "Spatial extent must cover graph bounds");
-  for (double coordinate : {result.spatial_bounds.min_x, result.spatial_bounds.max_x,
-                            result.spatial_bounds.min_y, result.spatial_bounds.max_y})
-    if (!std::isfinite(coordinate) || std::abs(coordinate) > 1e9)
-      throw GraphError("ROUTING_DATA_INVALID", "Routing extent is out of range");
-  result.cell_meters = number(field(root, "cellMeters"));
-  result.max_page_bytes = reference(field(root, "maxPageBytes"));
-  if (result.cell_meters != 1000 || result.max_page_bytes > kMaxPageBytes)
-    throw GraphError("ROUTING_DATA_INVALID", "Unsupported routing cell/page size");
-  result.node_count = reference(field(root, "nodeCount"));
-  result.edge_count = reference(field(root, "edgeCount"));
-  result.max_shared_width_meters = nonnegative(field(root, "maxSharedWidthMeters"));
-  result.heuristic_ratio = nonnegative(field(root, "heuristicRatio"));
-  if (result.heuristic_ratio > 1)
-    throw GraphError("ROUTING_DATA_INVALID", "Invalid global heuristic bound");
-  return result;
-} catch (const GraphError&) {
-  throw;
-} catch (const std::bad_alloc&) {
-  throw GraphError("ROUTING_BUDGET_EXCEEDED", "Routing metadata allocation failed");
-} catch (const std::exception&) {
-  throw GraphError("ROUTING_DATA_INVALID", "Routing metadata cannot be decoded");
-}
-
-DecodedPage decode_page(std::string_view kind, std::uint64_t page_id,
-                        std::string_view payload) try {
-  if (!page_id || page_id > kMaxReference || payload.size() > kMaxPageBytes)
-    throw GraphError("ROUTING_DATA_INVALID", "Routing page exceeds limits");
-  // Precharged by SqlTileSource before SQL bytes/DOM allocations. Values,
-  // strings and output containers are bounded independently of graph size.
-  const auto root = Parser(payload, kMaxPageValues).parse();
-  if (number(field(root, "formatVersion")) != 1 ||
-      string(field(root, "kind")) != kind || reference(field(root, "pageId")) != page_id)
-    throw GraphError("ROUTING_DATA_INVALID", "Routing page identity differs");
-  DecodedPage result;
-  if (kind == "topology") {
-    const auto& nodes = array(field(root, "nodes"));
-    if (nodes.empty() || nodes.size() > 128)
-      throw GraphError("ROUTING_DATA_INVALID", "Invalid topology page node count");
-    result.nodes.reserve(nodes.size());
-    for (const auto& value : nodes) {
-      TopologyNode node;
-      node.info = {{reference(field(value, "id")), page_id},
-          source_id(field(value, "sourceId")),
-          {number(field(value, "x")), number(field(value, "y"))}};
-      for (const auto& old : result.nodes)
-        if (old.info.ref.id == node.info.ref.id)
-          throw GraphError("ROUTING_DATA_INVALID", "Duplicate routing node");
-      const auto& arcs = array(field(value, "arcs"));
-      node.arcs.reserve(arcs.size());
-      for (const auto& a : arcs) {
-        node.arcs.push_back({{reference(field(a, "to")), reference(field(a, "toPage"))},
-          {number(field(a, "x")), number(field(a, "y"))},
-          {reference(field(a, "edge")), reference(field(a, "edgePage"))},
-          nonnegative(field(a, "length")), edge_kind(string(field(a, "kind"))),
-          wait_value(field(a, "wait"))});
-      }
-      result.resident_bytes += node.info.source_id.capacity() + node.arcs.capacity() * sizeof(Arc);
-      result.nodes.push_back(std::move(node));
-    }
-    result.resident_bytes += result.nodes.capacity() * sizeof(TopologyNode);
-  } else if (kind == "geometry") {
-    const auto& edges = array(field(root, "edges"));
-    if (edges.empty() || edges.size() > 128)
-      throw GraphError("ROUTING_DATA_INVALID", "Invalid geometry page edge count");
-    result.edges.reserve(edges.size());
-    for (const auto& value : edges) {
-      EdgeInfo info;
-      info.ref = {reference(field(value, "id")), page_id};
-      info.from = {reference(field(value, "from")), reference(field(value, "fromPage"))};
-      info.to = {reference(field(value, "to")), reference(field(value, "toPage"))};
-      // Reuse the canonical edge parser; no complete graph is assembled.
-      JsonValue envelope;
-      envelope.type = JsonValue::Type::object;
-      envelope.data = JsonValue::Object{};
-      JsonValue nodes, records;
-      nodes.type = records.type = JsonValue::Type::array;
-      nodes.data = JsonValue::Array{};
-      records.data = JsonValue::Array{field(value, "record")};
-      auto& object = std::get<JsonValue::Object>(envelope.data);
-      object.emplace("nodes", std::move(nodes));
-      object.emplace("edges", std::move(records));
-      info.edge = std::move(parse_graph_fields(envelope, true).edges.front());
-      source_id(field(field(value, "record"), "id"));
-      if (info.edge.path.size() < 2 || !std::isfinite(info.edge.width_meters) || info.edge.width_meters < 0 ||
-          (info.edge.wait_seconds && (!std::isfinite(*info.edge.wait_seconds) || *info.edge.wait_seconds < 0)))
-        throw GraphError("ROUTING_DATA_INVALID", "Invalid routing geometry");
-      for (std::size_t i = 1; i < info.edge.path.size(); ++i) {
-        const auto a = info.edge.path[i-1], b = info.edge.path[i];
-        info.length += std::hypot(a.x-b.x, a.y-b.y);
-      }
-      if (!std::isfinite(info.length) || info.length <= 0)
-        throw GraphError("ROUTING_DATA_INVALID", "Invalid routing edge length");
-      for (const auto& old : result.edges)
-        if (old.ref.id == info.ref.id)
-          throw GraphError("ROUTING_DATA_INVALID", "Duplicate routing edge");
-      result.resident_bytes += edge_memory(info.edge);
-      result.edges.push_back(std::move(info));
-    }
-    result.resident_bytes += result.edges.capacity() * sizeof(EdgeInfo);
-  } else if (kind == "spatial") {
-    const auto& refs = array(field(root, "edges"));
-    if (refs.empty() || refs.size() > 128)
-      throw GraphError("ROUTING_DATA_INVALID", "Invalid spatial page edge count");
-    result.spatial.reserve(refs.size());
-    for (const auto& ref : refs)
-      result.spatial.push_back({reference(field(ref, "id")), reference(field(ref, "page"))});
-    result.resident_bytes += result.spatial.capacity() * sizeof(EdgeRef);
-  } else {
-    throw GraphError("ROUTING_DATA_INVALID", "Unknown routing page kind");
-  }
-  result.resident_bytes += sizeof(DecodedPage);
-  return result;
-} catch (const GraphError&) {
-  throw;
-} catch (const std::bad_alloc&) {
-  throw GraphError("ROUTING_BUDGET_EXCEEDED", "Routing page allocation failed");
-} catch (const std::exception&) {
-  throw GraphError("ROUTING_DATA_INVALID", "Routing page cannot be decoded");
-}
-}  // namespace paged
 
 }  // namespace isochrone

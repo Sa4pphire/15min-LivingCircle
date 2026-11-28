@@ -11,8 +11,6 @@
 #include "fixed_graph_store.hpp"
 #include "rpc_options.hpp"
 
-namespace isochrone::paged { class SqlTileSource; }
-
 namespace isochrone::rpc {
 
 class EngineServiceImpl final
@@ -20,8 +18,7 @@ class EngineServiceImpl final
  public:
   explicit EngineServiceImpl(
       int compute_capacity = kDefaultComputeCapacity,
-      std::unique_ptr<const GraphSnapshot> snapshot = {},
-      std::shared_ptr<paged::SqlTileSource> sql_source = {});
+      std::unique_ptr<const GraphSnapshot> snapshot = {});
 
   void BeginDrain() noexcept;
 
@@ -40,14 +37,8 @@ class EngineServiceImpl final
       const ::livingcircle::engine::v1::HealthRequest* request,
       ::livingcircle::engine::v1::JsonReply* response) override;
 
-  ::grpc::Status ComputeOnRegion(
-      ::grpc::ServerContext* context,
-      const ::livingcircle::engine::v1::RegionComputeRequest* request,
-      ::livingcircle::engine::v1::RegionComputeReply* response) override;
-
  private:
   FixedGraphStore graphs_;
-  std::shared_ptr<paged::SqlTileSource> sql_source_;
   std::atomic<bool> draining_{false};
   ComputeGate computing_;
 };

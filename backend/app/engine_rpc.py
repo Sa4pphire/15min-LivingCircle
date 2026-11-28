@@ -109,7 +109,7 @@ class GrpcTransport:
         await call.code()
 
     async def _invoke(self, method: str, request, timeout: float, *,
-                      reply_type=None, graph_id: str | None = None, region_ref=None):
+                      reply_type=None, graph_id: str | None = None):
         started = perf_counter()
         status = "CLIENT_ERROR"
         call = None
@@ -128,12 +128,6 @@ class GrpcTransport:
                 status = "GRAPH_VERSION_MISMATCH"
                 raise EngineError("C++ RPC 回复的图版本与请求不一致",
                                   code="GRAPH_VERSION_MISMATCH")
-            if region_ref is not None and (
-                    reply.region_id != region_ref.region_id or
-                    reply.version_id != region_ref.version_id or
-                    reply.routing_model_version != region_ref.routing_model_version):
-                raise EngineError('C++ RPC 回复的 SQL 路由版本与请求不一致',
-                                  code='GRAPH_VERSION_MISMATCH')
             status = "OK"
             return reply
         except asyncio.CancelledError:
@@ -156,21 +150,9 @@ class GrpcTransport:
                 method, graph_id or "-", status, (perf_counter() - started) * 1000)
 
     async def run_engine(self, payload: dict[str, Any], *,
-                         graph_id: str | None = None, region_ref=None) -> dict[str, Any]:
+                         graph_id: str | None = None) -> dict[str, Any]:
         started = perf_counter()
-        if region_ref is not None:
-            from .routing_ref import RoutingRegionRef
-            if not isinstance(region_ref, RoutingRegionRef) or graph_id is not None:
-                raise EngineError('SQL 路由请求身份无效', code='INVALID_INPUT')
-            if not all(hasattr(self._messages, name) for name in
-                       ('RegionComputeRequest', 'RegionComputeReply')):
-                raise EngineError('RPC 绑定缺少 SQL 分页方法，请重新生成协议代码。',
-                                  code='ENGINE_CONFIGURATION_ERROR')
-            method = 'ComputeOnRegion'
-            # Reject graph fields rather than accidentally accepting a full graph.
-            encoded = encode_analysis_request(payload)
-            reply_type = self._messages.RegionComputeReply
-        elif graph_id is None:
+        if graph_id is None:
             method = "Compute"
             encoded = encode_engine_input(payload)
             reply_type = self._messages.JsonReply
@@ -191,22 +173,15 @@ class GrpcTransport:
         encoded_at = perf_counter()
         if len(encoded) > MAX_JSON_INPUT_BYTES:
             raise EngineError("INVALID_INPUT: engine input is too large", code="INVALID_INPUT")
-        if region_ref is not None:
-            request = self._messages.RegionComputeRequest(
-                region_id=region_ref.region_id, version_id=region_ref.version_id,
-                routing_model_version=region_ref.routing_model_version,
-                analysis_request_json=encoded)
-        elif graph_id is None:
+        if graph_id is None:
             request = self._messages.ComputeRequest(request_json=encoded)
         else:
             request = self._messages.GraphComputeRequest(
                 graph_id=graph_id, analysis_request_json=encoded)
         if request.ByteSize() > MAX_SEND_MESSAGE_BYTES:
             raise EngineError("C++ RPC 请求超过消息大小限制", code="INVALID_INPUT")
-        invoke_options = {'reply_type': reply_type, 'graph_id': graph_id}
-        if region_ref is not None:
-            invoke_options['region_ref'] = region_ref
-        reply = await self._invoke(method, request, COMPUTE_DEADLINE_SECONDS, **invoke_options)
+        reply = await self._invoke(method, request, COMPUTE_DEADLINE_SECONDS,
+                                   reply_type=reply_type, graph_id=graph_id)
         stdout = reply.response_json
         received_at = perf_counter()
         result = decode_engine_result(stdout)
@@ -222,8 +197,6 @@ class GrpcTransport:
         }
         if graph_id is not None:
             result["diagnostics"]["invocation"]["graphId"] = graph_id
-        if region_ref is not None:
-            result['diagnostics']['invocation']['routingRegion'] = region_ref.as_dict()
         return result
 
     async def check_engine(self) -> EngineHealth:

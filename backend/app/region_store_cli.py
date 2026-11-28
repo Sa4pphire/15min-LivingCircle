@@ -17,16 +17,12 @@ def main() -> int:
     importer = commands.add_parser('import', help='导入已校验区域目录，默认不发布')
     importer.add_argument('directory', type=Path)
     importer.add_argument('--publish', action='store_true')
-    importer.add_argument('--routing', action='store_true', help='同时构建 SQL 分页路由模型，需要先执行 init')
     publisher = commands.add_parser('publish', help='切换发布指针；API 重启后生效')
     publisher.add_argument('region_id')
     publisher.add_argument('version_id')
     backfill = commands.add_parser('backfill', help='为指定不可变版本补建图块和 POI 读取模型，不发布')
     backfill.add_argument('region_id')
     backfill.add_argument('version_id')
-    routing_backfill = commands.add_parser('routing-backfill', help='为归档版本补建分页路由模型，不改变发布指针')
-    routing_backfill.add_argument('region_id')
-    routing_backfill.add_argument('version_id')
     commands.add_parser('list', help='列出数据库当前发布指针')
     exporter = commands.add_parser('export', help='导出指定完整版本到一个不存在的目录')
     exporter.add_argument('region_id')
@@ -37,17 +33,15 @@ def main() -> int:
         repository = MySQLRegionRepository()
         if args.command == 'init':
             repository.initialize_schema()
-            result = {'schema': 4, 'initialized': True}
+            result = {'schema': 3, 'initialized': True}
         elif args.command == 'import':
-            result = repository.import_directory(args.directory, publish=args.publish, routing=args.routing)
+            result = repository.import_directory(args.directory, publish=args.publish)
         elif args.command == 'publish':
             repository.publish(args.region_id, args.version_id)
             result = {'region_id': args.region_id, 'version_id': args.version_id,
                       'published': True, 'requiresBackendRestart': True}
         elif args.command == 'backfill':
             result = repository.backfill(args.region_id, args.version_id)
-        elif args.command == 'routing-backfill':
-            result = repository.routing_backfill(args.region_id, args.version_id)
         elif args.command == 'list':
             result = {'published': repository.list_published()}
         else:

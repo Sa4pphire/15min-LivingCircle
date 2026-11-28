@@ -43,7 +43,7 @@ def project_bd09(region):
 
 
 def validate_document(document, region):
-    graph = region.graph_header()
+    graph = region.graph_store.header if region.storage_backend == 'mysql' else region.graph_header()
     key, origin = graph_origin(graph)
     return validate_poi_snapshot(document, {
         'regionId': region.manifest['id'],

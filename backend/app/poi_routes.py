@@ -202,22 +202,7 @@ class PoiRouteStore:
         estimated_access = facility is None
         access_distance = 0
         if estimated_access:
-            paged_context = metadata.get('_pagedRegionContext')
-            if paged_context is not None:
-                # Synthetic access is explicitly local in SQL mode. Reading a
-                # whole city just to find a remote parcel connector is forbidden.
-                from .settings import settings
-                edges = await asyncio.to_thread(paged_context.local_edges, point,
-                                               settings.navigation_max_access_meters + 10)
-            else:
-                edges = payload['edges']
-            facility, access_distance = estimate_poi_access(poi_id, point, edges)
-            if paged_context is not None and facility is not None:
-                facility['entrances'] = [entrance for entrance in facility['entrances']
-                    if sum(math.dist(a, b) for a, b in zip(entrance.get('accessPathMeters', []),
-                       entrance.get('accessPathMeters', [])[1:])) <= settings.navigation_max_access_meters]
-                if not facility['entrances']:
-                    facility = None
+            facility, access_distance = estimate_poi_access(poi_id, point, payload["edges"])
         base["destinationAccessMode"] = "estimated_straight_line" if estimated_access else "bound_entrance"
         base["destinationAccessDistanceMeters"] = access_distance
         if estimated_access:
@@ -232,10 +217,8 @@ class PoiRouteStore:
                    "routeFacilityId": facility["id"], "routeOnly": True}
         # Keep the original analysis identity for every derived route. Legacy
         # editor/local/full-graph contexts do not acquire a configured ID here.
-        region_ref = metadata.get('_routingRegionRef')
-        result = (await run_engine(request, region_ref=region_ref) if region_ref is not None else
-                  await run_engine(request, graph_id=graph_id) if graph_id is not None else
-                  await run_engine(request))
+        result = (await run_engine(request, graph_id=graph_id) if graph_id is not None
+                  else await run_engine(request))
         route = result.get("facilityRoute")
         if not isinstance(route, dict) or route.get("facilityId") != facility["id"]:
             raise ValueError("C++ 引擎缺少匹配的 POI 路径结果，请更新引擎后重试。")

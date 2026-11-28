@@ -33,7 +33,7 @@ def analysis_geometry_bd09(report):
     meta = report.get('metadata', {})
     region = resolve_region(meta.get('regionId') or settings.region_id,
                             meta.get('packageVersionId') or report.get('packageVersionId'))
-    graph = region.graph_header()
+    graph = region.graph_store.header if region.storage_backend == 'mysql' else region.graph_header()
     origin = graph['originWgs84']
     asset = asset_document(region, 'alignment')
     if grid_frame_from_asset({'coordType': 'wgs84ll', 'originWgs84': origin}, asset) is None:

@@ -11,13 +11,6 @@ _repository = None
 _regions: dict | None = None
 
 
-def _open_serving_version(repository, identity, version):
-    if settings.cpp_engine_paged_sql:
-        from .mysql_routing import open_routing_snapshot
-        return open_routing_snapshot(repository, identity, version)
-    return repository.open_version(identity, version)
-
-
 def write_package(directory: Path, manifest_bytes: bytes,
                   files: dict[str, bytes]) -> RegionPackage:
     """Write one newly-owned directory and validate the complete package."""
@@ -69,7 +62,7 @@ def initialize_region_storage() -> None:
         if (not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,79}', identity) or
                 not re.fullmatch(r'[a-f0-9]{64}', version)):
             raise ValueError('数据库区域版本标识无效')
-        regions[identity] = _open_serving_version(repository, identity, version)
+        regions[identity] = repository.open_version(identity, version)
     # Publish only after all lightweight headers have been checked.
     _repository, _regions = repository, regions
 
@@ -83,7 +76,7 @@ def stored_region(identity: str, version: str | None = None):
     if version is None or version == selected.storage_version:
         return selected
     # A page/report can still name an immutable historical ready version.
-    return _open_serving_version(_repository, identity, version)
+    return _repository.open_version(identity, version)
 
 
 def stored_regions() -> tuple[RegionPackage, ...]:

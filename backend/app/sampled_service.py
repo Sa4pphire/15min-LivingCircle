@@ -38,7 +38,7 @@ async def _collect_rule_pois(client, center, radius, geometry, *, region_id=None
     records, info = await service.search(center, radius, CATEGORIES, bounds=bounds)
     project = None
     try:
-        graph = await asyncio.to_thread(region.graph_header)
+        graph = region.graph_store.header if region.storage_backend == 'mysql' else await asyncio.to_thread(region.graph)
         key = 'originWgs84' if 'originWgs84' in graph else 'originBd09'
         project, alignment = await service.frame({'coordType': 'wgs84ll' if key == 'originWgs84' else 'bd09ll',
                                                   'regionId': region.manifest['id'],

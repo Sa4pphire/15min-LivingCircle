@@ -48,7 +48,6 @@ add_library(isochrone_core
   src/reachability.cpp
   src/display_geometry.cpp
   src/coverage_analysis.cpp
-  src/paged_engine.cpp
 )
 target_link_libraries(isochrone_core PUBLIC isochrone_geometry)
 isochrone_target_defaults(isochrone_core)
@@ -75,11 +74,6 @@ if(BUILD_GRAPH_SNAPSHOT_LOADER)
   target_link_libraries(isochrone_snapshot_io
       PUBLIC isochrone_json PRIVATE OpenSSL::Crypto)
   isochrone_target_defaults(isochrone_snapshot_io)
-endif()
-
-option(BUILD_SQL_ROUTING "Build the bounded SQL routing page source" OFF)
-if(BUILD_SQL_ROUTING)
-  include(cmake/SqlRouting.cmake)
 endif()
 
 option(BUILD_RPC_SERVER "Build the optional Linux gRPC server and client" OFF)

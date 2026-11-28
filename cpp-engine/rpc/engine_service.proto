@@ -5,7 +5,6 @@ package livingcircle.engine.v1;
 service EngineService {
   rpc Compute(ComputeRequest) returns (JsonReply);
   rpc ComputeOnGraph(GraphComputeRequest) returns (GraphComputeReply);
-  rpc ComputeOnRegion(RegionComputeRequest) returns (RegionComputeReply);
   rpc Health(HealthRequest) returns (JsonReply);
 }
 
@@ -35,21 +34,6 @@ message GraphSnapshotInfo {
   uint64 node_count = 3;
   uint64 edge_count = 4;
   uint64 path_point_count = 5;
-}
-
-message RegionComputeRequest {
-  string region_id = 1;
-  string version_id = 2;
-  uint32 routing_model_version = 3;
-  // Request only. SQL pages are fetched by C++, never embedded in this message.
-  bytes analysis_request_json = 4;
-}
-
-message RegionComputeReply {
-  string region_id = 1;
-  string version_id = 2;
-  uint32 routing_model_version = 3;
-  bytes response_json = 4;
 }
 
 message JsonReply {

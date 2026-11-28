@@ -58,8 +58,6 @@ class Settings:
     cpp_engine_transport: str = os.getenv("CPP_ENGINE_TRANSPORT", "subprocess")
     cpp_engine_rpc_port: int = int(os.getenv("CPP_ENGINE_RPC_PORT", "50051"))
     cpp_engine_rpc_capacity: int = int(os.getenv("CPP_ENGINE_RPC_CAPACITY", "2"))
-    cpp_engine_paged_sql: bool = os.getenv(
-        'CPP_ENGINE_PAGED_SQL', 'false').strip().lower() in ('true', '1')
     cpp_engine_graph_artifact: Path | None = _optional_repo_path("CPP_ENGINE_GRAPH_ARTIFACT")
     cpp_engine_graph_id: str = os.getenv("CPP_ENGINE_GRAPH_ID", "").strip()
     cpp_engine_graph_context: Path | None = _optional_repo_path("CPP_ENGINE_GRAPH_CONTEXT")
@@ -128,11 +126,6 @@ class Settings:
             raise ValueError("CPP_ENGINE_RPC_CAPACITY must be an integer from 1 to 2147483647")
         graph_options = (self.cpp_engine_graph_artifact is not None,
                          bool(self.cpp_engine_graph_id), self.cpp_engine_graph_context is not None)
-        if self.cpp_engine_paged_sql:
-            if self.cpp_engine_transport != 'grpc' or self.region_storage_backend != 'mysql':
-                raise ValueError('CPP_ENGINE_PAGED_SQL requires grpc and mysql storage')
-            if any(graph_options):
-                raise ValueError('Paged SQL and resident graph settings are mutually exclusive')
         if any(graph_options) and not all(graph_options):
             raise ValueError("CPP_ENGINE_GRAPH_ARTIFACT, CPP_ENGINE_GRAPH_ID and CPP_ENGINE_GRAPH_CONTEXT must be set together")
         if all(graph_options):

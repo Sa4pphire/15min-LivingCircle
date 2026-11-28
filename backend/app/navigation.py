@@ -92,15 +92,11 @@ class NavigationRegion:
         return None
 
     def complete_graph(self):
-        if hasattr(self.context, 'routing_ref'):
-            raise RuntimeError('SQL 分页导航禁止整图加载')
         if self.fixed:
             return {**self.context._network, 'facilities': self.context._defaults.get('facilities', [])}
         return self.context.store.load_all(limits=ENGINE_GRAPH_LIMITS)[0]
 
     def bound_facility(self, uid):
-        if hasattr(self.context, 'routing_ref'):
-            return self.context.snapshot.get_facility('baidu:' + uid)
         facilities = (self.context._defaults.get('facilities', []) if self.fixed
                       else self.header.get('facilities', []))
         return next((value for value in facilities if value.get('id') == 'baidu:' + uid), None)
@@ -133,7 +129,7 @@ def candidate_coverage(region, item):
 
 
 def prepare_route(region, item, origin, origin_edge_id):
-    """Resolve one target; SQL mode reads only its bounded access neighborhood."""
+    """Resolve one target and load the full graph before choosing entrances."""
     start = region.project(origin)
     if not region.contains(start):
         raise NavigationError('NAVIGATION_ORIGIN_OUTSIDE', '起点无法投影到当前路网，请在地图范围内重新选择。')
@@ -159,12 +155,9 @@ def prepare_route(region, item, origin, origin_edge_id):
     elif not region.contains(local):
         raise NavigationError('NAVIGATION_DESTINATION_OUTSIDE', '目的地超出当前路网覆盖范围，尚不能计算路线。')
 
-    paged = hasattr(region.context, 'routing_ref')
-    graph = None if paged else region.complete_graph()
+    graph = region.complete_graph()
     if facility is None:
-        edges = (region.context.local_edges(local, settings.navigation_max_access_meters + 10)
-                 if paged else graph['edges'])
-        facility, _ = estimate_poi_access(item['uid'], local, edges)
+        facility, _ = estimate_poi_access(item['uid'], local, graph['edges'])
         if facility:
             facility['entrances'] = [entrance for entrance in facility['entrances']
                 if sum(math.dist(a, b) for a, b in zip(entrance.get('accessPathMeters', []),
@@ -192,9 +185,8 @@ def prepare_route(region, item, origin, origin_edge_id):
                'maxOriginSnapMeters': settings.navigation_max_access_meters,
                'allowOffNetworkOrigin': region.header.get('synthetic') is True,
                'walkingSpeedMetersPerSecond': 1.3, 'crossingWaitSeconds': 20,
-               'destination': {'id': facility['id'], 'entrances': facility['entrances']}}
-    if graph is not None:
-        payload.update(nodes=graph['nodes'], edges=graph['edges'])
+               'destination': {'id': facility['id'], 'entrances': facility['entrances']},
+               'nodes': graph['nodes'], 'edges': graph['edges']}
     if origin_edge_id is not None:
         payload['originEdgeId'] = origin_edge_id
     return payload, base, facility
@@ -280,13 +272,6 @@ class NavigationService:
         self.candidates.clear()
 
     def _region(self, identity, version=None):
-        if settings.cpp_engine_paged_sql:
-            from .paged_context import load_paged_context
-            context = load_paged_context(identity, version)
-            metadata = context.source_metadata
-            return NavigationRegion(identity, context.package_version_id,
-                                    metadata['networkRevision'], context.header, metadata,
-                                    context.header['supportedCenterBoundsMeters'], context)
         fixed = self.fixed_selector(identity, version) if self.fixed_selector else None
         if fixed is not None:
             metadata, graph = fixed._metadata, fixed._network
@@ -352,9 +337,7 @@ class NavigationService:
             if region.revision != record['revision']:
                 raise NavigationError('NAVIGATION_REGION_CHANGED', '路网已更新，请重新搜索目的地。', 409)
             item = deepcopy(record['item'])
-            bound = (await owned_read(region.bound_facility, item['uid'])
-                     if not record['detailChecked'] else None)
-            if not record['detailChecked'] and bound is None:
+            if not record['detailChecked'] and region.bound_facility(item['uid']) is None:
                 client = self.client_factory(limiter=self.limiter)
                 try:
                     async with asyncio.timeout(SEARCH_TIMEOUT_SECONDS):
@@ -399,9 +382,6 @@ class NavigationService:
                                                    request.origin.model_dump(), request.originEdgeId)
         if payload is None:
             return base
-        region_ref = getattr(region.context, 'routing_ref', None)
         graph_id = region.metadata.get('graphId') if region.fixed else None
-        kwargs = ({'region_ref': region_ref} if region_ref is not None else
-                  {'graph_id': graph_id} if graph_id else {})
-        result = await run_engine(payload, **kwargs)
+        result = await run_engine(payload, **({'graph_id': graph_id} if graph_id else {}))
         return route_result(result, region, base, facility)

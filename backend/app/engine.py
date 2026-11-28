@@ -162,8 +162,8 @@ class SubprocessTransport:
     """Keep the original process entry points and their cleanup behavior."""
 
     async def run_engine(self, payload: dict[str, Any], *,
-                         graph_id: str | None = None, region_ref=None) -> dict[str, Any]:
-        if graph_id is not None or region_ref is not None:
+                         graph_id: str | None = None) -> dict[str, Any]:
+        if graph_id is not None:
             raise EngineError("固定图计算要求 CPP_ENGINE_TRANSPORT=grpc",
                               code="ENGINE_CONFIGURATION_ERROR")
         return await _run_engine(payload)
@@ -228,9 +228,7 @@ class EngineRuntime:
         await self._idle.wait()
 
     async def run_engine(self, payload: dict[str, Any], *,
-                         graph_id: str | None = None, region_ref=None) -> dict[str, Any]:
-        if graph_id is not None and region_ref is not None:
-            raise EngineError('不能同时选择固定快照和 SQL 路由版本', code='INVALID_INPUT')
+                         graph_id: str | None = None) -> dict[str, Any]:
         if self._closing or (self._draining and not _engine_admitted_analysis.get()):
             raise EngineBusy("服务正在关闭")
         caller = asyncio.current_task()
@@ -256,9 +254,7 @@ class EngineRuntime:
             permit_wait_ms = round((perf_counter() - waiting_since) * 1000, 3)
             if self._closing:
                 raise EngineBusy("服务正在关闭")
-            if region_ref is not None:
-                result = await self._transport.run_engine(payload, region_ref=region_ref)
-            elif graph_id is None:
+            if graph_id is None:
                 result = await self._transport.run_engine(payload)
             else:
                 result = await self._transport.run_engine(payload, graph_id=graph_id)
@@ -376,10 +372,7 @@ def get_engine_runtime(*, restart: bool = False) -> EngineRuntime:
 
 
 async def run_engine(payload: dict[str, Any], *,
-                     graph_id: str | None = None, region_ref=None) -> dict[str, Any]:
-    if region_ref is not None:
-        return await get_engine_runtime().run_engine(payload, region_ref=region_ref,
-                                                     graph_id=graph_id)
+                     graph_id: str | None = None) -> dict[str, Any]:
     return await get_engine_runtime().run_engine(payload, graph_id=graph_id)
 
 

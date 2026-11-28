@@ -5,7 +5,7 @@ manifest hashes, numeric text, coordinate order and authoring data survive.
 Each operation owns a short-lived connection. Read models are built during
 administrative import/backfill, not during online graph reads. No implicit DDL.
 """
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from collections.abc import Mapping
 import hashlib
 import json
@@ -172,8 +172,7 @@ class MySQLRegionRepository:
         schema_dir = Path(__file__).resolve().parents[1] / 'sql'
         with self._connection() as connection, connection.cursor() as cursor:
             # Explicit administrative migrations; never called by app startup.
-            for name in ('001_region_packages.sql', '002_region_read_models.sql', '003_provider_cache.sql',
-                         '004_routing_pages.sql'):
+            for name in ('001_region_packages.sql', '002_region_read_models.sql', '003_provider_cache.sql'):
                 for statement in (schema_dir / name).read_text(encoding='utf-8').split(';'):
                     if statement.strip():
                         cursor.execute(statement)
@@ -229,66 +228,9 @@ class MySQLRegionRepository:
         return {'region_id': region_id, 'version_id': version_id,
                 'readModelVersion': MODEL_VERSION, 'ready': True}
 
-    def routing_backfill(self, region_id: str, version_id: str) -> dict:
-        """Build routing pages from one archived file at a time; never load_version."""
-        from .routing_read_model import prepare_routing_model, ROUTING_MODEL_VERSION
-        from .mysql_read_models import require_ready
-        _identity(region_id, version_id)
-        with self._connection() as connection, connection.cursor() as cursor:
-            cursor.execute('SELECT manifest_sha256,CASE WHEN OCTET_LENGTH(manifest_bytes)<=%s '
-                           'THEN manifest_bytes END AS manifest_bytes FROM region_versions '
-                           'WHERE region_id=%s AND version_id=%s', (MAX_FILE_BYTES, region_id, version_id))
-            row = cursor.fetchone()
-            if row is None:
-                raise FileNotFoundError('指定区域版本不存在')
-            if row['manifest_bytes'] is None or _digest(bytes(row['manifest_bytes'])) != row['manifest_sha256']:
-                raise RegionStoreError('归档清单大小或校验和无效')
-            manifest_bytes = bytes(row['manifest_bytes'])
-            cursor.execute('SELECT relative_path,file_role,sha256 FROM region_files '
-                           'WHERE region_id=%s AND version_id=%s ORDER BY relative_path', (region_id, version_id))
-            members = list(cursor.fetchall())
-        repository = self
-
-        class ArchivedFiles(Mapping):
-            def __init__(self):
-                self.entries = {row['relative_path']: row for row in members}
-
-            def __iter__(self):
-                return iter(self.entries)
-
-            def __len__(self):
-                return len(self.entries)
-
-            def __getitem__(self, relative):
-                expected = self.entries[relative]
-                with repository._connection() as connection, connection.cursor() as cursor:
-                    cursor.execute('SELECT sha256,CASE WHEN OCTET_LENGTH(payload)<=%s THEN payload END AS payload '
-                                   'FROM region_files WHERE region_id=%s AND version_id=%s AND relative_path=%s',
-                                   (MAX_FILE_BYTES, region_id, version_id, relative))
-                    row = cursor.fetchone()
-                if (row is None or row['payload'] is None or row['sha256'] != expected['sha256'] or
-                        _digest(bytes(row['payload'])) != row['sha256']):
-                    raise RegionStoreError('归档文件缺失、超过预算或校验失败')
-                return bytes(row['payload'])
-
-        files = ArchivedFiles()
-        manifest, roles, actual_version = _snapshot(manifest_bytes, files)
-        if actual_version != version_id or manifest['id'] != region_id or any(
-                row['file_role'] != roles.get(row['relative_path']) for row in members):
-            raise RegionStoreError('归档内容与版本身份不一致')
-        with prepare_routing_model(manifest, files, version_id) as prepared:
-            with self._connection() as connection, connection.cursor() as cursor:
-                cursor.execute('SELECT region_id FROM regions WHERE region_id=%s FOR UPDATE', (region_id,))
-                require_ready(cursor, region_id, version_id)
-                prepared.write(cursor)
-                connection.commit()
-        return {'region_id': region_id, 'version_id': version_id,
-                'routingModelVersion': ROUTING_MODEL_VERSION, 'ready': True}
-
-    def import_directory(self, directory: Path, *, publish: bool = False, routing: bool = False) -> dict:
+    def import_directory(self, directory: Path, *, publish: bool = False) -> dict:
         from .region_package import load_region
         from .mysql_read_models import MODEL_VERSION, build_read_model, write_read_model
-        from .routing_read_model import prepare_routing_model
 
         directory = Path(directory).resolve()
         region = load_region(directory)
@@ -318,8 +260,7 @@ class MySQLRegionRepository:
             raise ValueError('区域路网、底图的区域标识或坐标原点不一致')
         prepared = build_read_model(manifest, files)
 
-        with (prepare_routing_model(manifest, files, version_id) if routing else nullcontext(None)) as routing_model, \
-                self._connection() as connection, connection.cursor() as cursor:
+        with self._connection() as connection, connection.cursor() as cursor:
             # Serialize imports/publications for this region while retaining
             # every immutable old version. No replace/delete of graph rows.
             cursor.execute('INSERT INTO regions (region_id) VALUES (%s) '
@@ -348,16 +289,13 @@ class MySQLRegionRepository:
             elif previous['manifest_sha256'] != _digest(manifest_bytes):
                 raise RegionStoreError('数据库已有内容版本与导入清单不一致')
             write_read_model(cursor, region_id, version_id, prepared)
-            if routing_model is not None:
-                routing_model.write(cursor)
             if publish:
                 cursor.execute('UPDATE regions SET current_version_id=%s WHERE region_id=%s',
                                (version_id, region_id))
             connection.commit()
         return {'region_id': region_id, 'version_id': version_id,
                 'package_version': manifest['version'], 'created': created, 'published': publish,
-                'readModelVersion': MODEL_VERSION, 'ready': True,
-                **({'routingModelVersion': 1} if routing else {})}
+                'readModelVersion': MODEL_VERSION, 'ready': True}
 
     def publish(self, region_id: str, version_id: str) -> None:
         from .mysql_read_models import require_ready
