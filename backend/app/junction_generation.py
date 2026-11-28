@@ -218,8 +218,9 @@ def generate_network_junctions(source: dict, annotations: dict, graph: dict, *,
                     elif any(existing[eid]['kind'] == 'crossing' for eid in proposal['annotation']['retireEdgeIds']):
                         candidate.update(status='pending', reason='existing_crossing_preserved')
                     else:
-                        crossing_ids = tuple(choices.get(candidate['id'], []))
+                        crossing_ids = tuple(choices[candidate['id']]) if candidate['id'] in choices else None
                         staged, record = apply_junction_proposal(draft, proposal, selected_crossing_ids=crossing_ids)
+                        enabled = {c['id'] for c in record['connectors'] if c['kind'] == 'crossing'}
                         nodes = {n['id']: n for n in staged['nodes']}
                         ports = {p['id']: p['nodeId'] for p in record['ports']}
                         for link in proposal['annotation']['connectors']:
@@ -227,7 +228,7 @@ def generate_network_junctions(source: dict, annotations: dict, graph: dict, *,
                                 path = [[nodes[ports[link[k]]]['xMeters'], nodes[ports[link[k]]]['yMeters']]
                                         for k in ('fromPort', 'toPort')]
                                 candidate['crossings'].append({**link, 'pathMeters': path,
-                                                               'selected': link['id'] in crossing_ids})
+                                                               'selected': link['id'] in enabled})
                         if selected is None or candidate['id'] in selected:
                             draft = staged
                             candidate.update(status='generated', reason=None)

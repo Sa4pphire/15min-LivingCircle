@@ -1012,7 +1012,7 @@ function draw() {
     for (const candidate of generationPreview.value.candidates) {
       for (const crossing of candidate.crossings ?? []) {
         if (crossing.pathMeters?.length >= 2 && intersectsBounds(pathBounds(crossing.pathMeters), viewport)) {
-          stroke(ctx, crossing.pathMeters, '#bd741e', 2.5, true);
+          stroke(ctx, crossing.pathMeters, '#bd741e', 2.5, !crossing.selected);
         }
       }
     }
@@ -1192,8 +1192,8 @@ onUnmounted(() => {
             </dl>
             <p v-if="!generationPreview.summary.generated" role="status">没有可新增的普通路口。已生成或已有模型的路口会保留；不适用的路口可按下方原因处理。</p>
             <label class="ne-generation-visibility"><input v-model="showGeneration" type="checkbox" />显示生成预览</label>
-            <p class="ne-generation-legend"><span>绿线：新连接或调整后的路段</span><span>灰虚线：将被替换的原路段</span><span>橙虚线：待确认过街，不参与寻路</span></p>
-            <p>{{ generationPreview.summary.crossingCandidates }} 条过街候选暂未启用。采纳后可用过街连线工具确认接入。</p>
+            <p class="ne-generation-legend"><span>绿线为新增或调整的路段</span><span>灰虚线为待替换路段</span><span>橙实线为草案启用的过街，橙虚线为待选过街</span></p>
+            <p>{{ generationPreview.summary.crossingCandidates }} 条候选中，草案启用 {{ generationPreview.summary.selectedCrossings }} 条模拟过街，采纳后按请求计入过街等待。</p>
             <div class="ne-generation-actions"><button class="ne-primary" :disabled="busy || !generationPreview.summary.generated" @click="acceptGeneration">采纳草案</button><button :disabled="busy" @click="discardGeneration(); message = '已取消生成预览，当前路网保持原样。'">取消预览</button></div>
             <p class="ne-small">采纳可撤销；点击“保存本地”后才写入区域文件。</p>
             <label class="ne-generation-filter" for="ne-generation-filter">候选列表<select id="ne-generation-filter" v-model="generationFilter"><option v-for="(label, status) in generationLabels" :key="status" :value="status">{{ label }}</option></select></label>
@@ -1209,7 +1209,7 @@ onUnmounted(() => {
           </template>
           <template v-else>
             <button :disabled="!graph || loading || busy || region.authoringWorkspace" @click="generateNetwork">生成并预览</button>
-            <p class="ne-small">先预览再采纳，几何推测的过街默认不启用。</p>
+            <p class="ne-small">普通同层十字路口默认启用四侧模拟过街，实际横道位置待核。可预览后采纳。</p>
           </template>
         </section>
         <section v-if="toolGroup === 'review' && reviewMode === 'refine'" class="ne-refinement-panel" aria-labelledby="ne-refinement-title" :aria-busy="refinementLoading">

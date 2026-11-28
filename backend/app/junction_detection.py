@@ -15,6 +15,23 @@ MIN_TRACE_METERS = 3.0
 STABILITY_DEGREES = 15.0
 OPPOSITE_TOLERANCE = 30.0
 PARALLEL_TOLERANCE = 25.0
+# Nearby centres or marked crossings need a single layout for the whole junction.
+JUNCTION_REVIEW_RADIUS = 35.0
+
+
+def _ordinary_crossing_tags(tags: dict) -> bool:
+    return (tags.get("barrier", "no") == "no"
+            and str(tags.get("layer", "0")) == "0"
+            and all(tags.get(key, "no") == "no" for key in
+                    ("bridge", "tunnel", "divider", "dual_carriageway", "median", "motorroad"))
+            and tags.get("junction") is None and "crossing" not in tags
+            and tags.get("highway") != "crossing"
+            and tags.get("foot") in (None, "yes", "designated", "permissive")
+            and tags.get("access") in (None, "yes", "designated", "public", "permissive")
+            and str(tags.get("oneway", "no")) in ("no", "0", "false")
+            and str(tags.get("oneway:foot", "no")) in ("no", "0", "false")
+            and not any(key in tags for key in ("foot:conditional", "access:conditional",
+                                                "foot:forward", "foot:backward")))
 
 
 def _delta(a: float, b: float) -> float:
@@ -55,7 +72,8 @@ def _source_evidence(node: dict, arms: list[dict], junctions: list[dict], ways: 
     incident = {str(e.get("sourceWayId")) for e in arms}
     if "None" in incident:
         return source_id, {}, "source_refs_missing"
-    node_tags = {**(records[0].get("nodeTags", {}) if records else {}), **node.get("sourceTags", {})}
+    node_tags = {**(records[0].get("nodeTags", {}) if records else {}),
+                 **node.get("nodeTags", {}), **node.get("sourceTags", {})}
     if records:
         if any({str(w) for w in j.get("wayIds", [])} != incident for j in records):
             return source_id, node_tags, "source_topology_incomplete"
@@ -198,6 +216,17 @@ def detect_junctions(source: dict[str, Any], *, node_ids: Iterable[str] | None =
     protected = set(protected_node_ids)
     divided = {s.get("sourceEdgeId") for s in source.get("majorSidewalkPolicy", {}).get("selections", [])
                if s.get("model") == "paired_carriageway" or len(s.get("sides", [])) == 1}
+    tags_by_source = {str(j["sourceNodeId"]): j.get("nodeTags", {}) for j in junctions
+                      if j.get("sourceNodeId") is not None}
+    nearby = defaultdict(list)
+    def cell(point):
+        return tuple(math.floor(v / JUNCTION_REVIEW_RADIUS) for v in point)
+    for node_id, node in nodes.items():
+        tags = {**tags_by_source.get(str(node.get("sourceNodeId")), {}),
+                **node.get("nodeTags", {}), **node.get("sourceTags", {})}
+        if len(adjacency.get(node_id, ())) >= 3 or not _ordinary_crossing_tags(tags):
+            point = _xy(node)
+            nearby[cell(point)].append((node_id, point))
     result = []
     for nid in sorted(adjacency):
         arms = adjacency[nid]
@@ -246,6 +275,16 @@ def detect_junctions(source: dict[str, Any], *, node_ids: Iterable[str] | None =
         candidate["reason"] = reason
         if not reason:
             candidate["status"] = "ready"
+            ordinary = candidate["shape"] == "four_way" and _ordinary_crossing_tags(node_tags)
+            for arm in arms:
+                tags = {**ways.get(str(arm.get("sourceWayId")), {}).get("tags", {}), **_tags(arm)}
+                ordinary = (ordinary and arm["kind"] == "roadMajor" and _ordinary_crossing_tags(tags)
+                            and tags.get("highway") in ("residential", "tertiary", "secondary",
+                                                         "primary", "unclassified", "living_street"))
+            x, y = cell(_xy(node))
+            candidate["defaultFourWayCrossings"] = ordinary and not any(
+                other != nid and math.dist(point, _xy(node)) <= JUNCTION_REVIEW_RADIUS
+                for i in (x-1, x, x+1) for j in (y-1, y, y+1) for other, point in nearby[i, j])
             candidate["proposal"] = {"id": candidate["id"], "rawNodeIds": [nid],
                 "centerMeters": candidate["centerMeters"][:], "setbackMeters": 12,
                 "verificationStatus": "geometry_inferred_unverified", "source": "普通路口自动识别 v1",
