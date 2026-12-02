@@ -141,3 +141,6 @@ docker compose up --build -d
 ## 许可与数据来源
 
 代码采用 [MIT License](LICENSE)。OSM 衍生数据保留 © OpenStreetMap contributors 署名并遵循 ODbL；百度地图服务与数据遵循其使用条件。
+
+
+<img width="1118" height="791" alt="QQ20261202-161229" src="https://github.com/user-attachments/assets/f6517b1c-289f-404d-a868-da1ef4a927ae" />
